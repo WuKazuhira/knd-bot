@@ -112,6 +112,7 @@ func (d *DeckModule) handle(build func(context.Context, string, int) deckOptions
 		if limit := intField(parsed.options, "limit"); mode != "challenge_all" && limit > 0 && len(decks) > limit {
 			decks = decks[:limit]
 		}
+		d.enrichDecks(decks, suite, parsed.options, server)
 		algorithms := make([]string, len(decks))
 		for i := range algorithms {
 			algorithms[i] = "http"
@@ -304,7 +305,11 @@ func (d *DeckModule) userData(ctx context.Context, req router.Request, additiona
 func (d *DeckModule) loadUserSuite(ctx context.Context, uid string, server int, requireDeck bool) (map[string]any, error) {
 	var fetchErr error
 	var hasCards bool
-	usable := func(suite map[string]any) bool {
+	usable := func(suite map[string]any, fromLocal bool) bool {
+		// 公开 profile 快照含 totalPower 且无 userDecks/userAreas，只含少量展示卡，不能作为组卡全量 Suite 使用
+		if fromLocal && suite["totalPower"] != nil && len(sliceOfMap(suite["userDecks"])) == 0 && len(sliceOfMap(suite["userAreas"])) == 0 {
+			return false
+		}
 		hasUserCards := len(sliceOfMap(suite["userCards"])) > 0
 		hasCards = hasCards || hasUserCards
 		return hasUserCards && (!requireDeck || len(currentDeckMembers(suite)) == 5)
@@ -313,9 +318,11 @@ func (d *DeckModule) loadUserSuite(ctx context.Context, uid string, server int, 
 		data, err := d.fetcher.GetDeckSuite(ctx, uid, server)
 		fetchErr = err
 		if err == nil {
-			if suite := normalizeDeckSuite(data); usable(suite) {
+			if suite := normalizeDeckSuite(data); usable(suite, false) {
 				return suite, nil
 			}
+		} else {
+			log.Printf("[deck] GetDeckSuite failed uid=%s server=%d: %v", uid, server, err)
 		}
 	}
 	region := serverDirName(server)
@@ -324,13 +331,17 @@ func (d *DeckModule) loadUserSuite(ctx context.Context, uid string, server int, 
 		if err != nil {
 			continue
 		}
+		info, statErr := file.Stat()
 		decoder := json.NewDecoder(file)
 		decoder.UseNumber()
 		var data map[string]any
 		err = decoder.Decode(&data)
 		file.Close()
 		if err == nil {
-			if suite := normalizeDeckSuite(data); usable(suite) {
+			if suite := normalizeDeckSuite(data); usable(suite, true) {
+				if deckValue(suite, "upload_time", "updatedAt") == nil && statErr == nil {
+					suite["upload_time"] = info.ModTime().Unix()
+				}
 				return suite, nil
 			}
 		}
@@ -493,4 +504,232 @@ func raiseDeckAreaLevels(suite map[string]any, levels map[int]int) {
 		areas, _ := suite["userAreas"].([]any)
 		suite["userAreas"] = append(areas, deckArea(levels))
 	}
+}
+
+type deckMasterMeta struct {
+	rarity    string
+	trainable bool
+}
+
+type deckRarityCap struct {
+	maxLevel  int
+	maxSkill  int
+	maxMaster int
+}
+
+// Allium HTTP (/v1/recommend) 仅返回 cardId/powerTotal/eventBonus/skillScoreUp，
+// 渲染前从 suite.userCards 与主数据按与 Allium 一致的培养配置补齐等级、专精、技能与剧情阅读状态。
+func (d *DeckModule) enrichDecks(decks []map[string]any, suite map[string]any, options map[string]any, server int) {
+	if len(decks) == 0 {
+		return
+	}
+	userCards := make(map[int]map[string]any)
+	for _, uc := range sliceOfMap(suite["userCards"]) {
+		if cid := intField(uc, "cardId"); cid > 0 {
+			userCards[cid] = uc
+		}
+	}
+	masterByID := make(map[int]deckMasterMeta)
+	if rows, err := d.md.Load("cards.json", server); err == nil {
+		for _, row := range rows {
+			if id := intField(row, "id"); id > 0 {
+				costs, _ := row["specialTrainingCosts"].([]any)
+				masterByID[id] = deckMasterMeta{
+					rarity:    strField(row, "cardRarityType"),
+					trainable: len(costs) > 0,
+				}
+			}
+		}
+	}
+	rarityCaps := map[string]deckRarityCap{
+		"rarity_1":        {maxLevel: 20, maxSkill: 4, maxMaster: 5},
+		"rarity_2":        {maxLevel: 30, maxSkill: 4, maxMaster: 5},
+		"rarity_3":        {maxLevel: 50, maxSkill: 4, maxMaster: 5},
+		"rarity_4":        {maxLevel: 60, maxSkill: 4, maxMaster: 5},
+		"rarity_birthday": {maxLevel: 60, maxSkill: 4, maxMaster: 5},
+	}
+	if rows, err := d.md.Load("cardRarities.json", server); err == nil {
+		for _, row := range rows {
+			rt := strField(row, "cardRarityType")
+			if rt == "" {
+				continue
+			}
+			cap := rarityCaps[rt]
+			if maxLv := max(intField(row, "trainingMaxLevel"), intField(row, "maxLevel")); maxLv > 0 {
+				cap.maxLevel = maxLv
+			}
+			if maxSk := intField(row, "maxSkillLevel"); maxSk > 0 {
+				cap.maxSkill = maxSk
+			}
+			rarityCaps[rt] = cap
+		}
+	}
+	if rows, err := d.md.Load("masterLessons.json", server); err == nil {
+		maxMasterByRarity := make(map[string]int)
+		for _, row := range rows {
+			rt := strField(row, "cardRarityType")
+			if mr := intField(row, "masterRank"); rt != "" && mr > maxMasterByRarity[rt] {
+				maxMasterByRarity[rt] = mr
+			}
+		}
+		for rt, mr := range maxMasterByRarity {
+			cap := rarityCaps[rt]
+			cap.maxMaster = mr
+			rarityCaps[rt] = cap
+		}
+	}
+	epIDs := make(map[int][2]int)
+	if rows, err := d.md.Load("cardEpisodes.json", server); err == nil {
+		type epEntry struct {
+			id   int
+			part string
+		}
+		grouped := make(map[int][]epEntry)
+		for _, row := range rows {
+			cid, eid := intField(row, "cardId"), intField(row, "id")
+			if cid > 0 && eid > 0 {
+				grouped[cid] = append(grouped[cid], epEntry{id: eid, part: strField(row, "cardEpisodePartType")})
+			}
+		}
+		for cid, list := range grouped {
+			slices.SortFunc(list, func(a, b epEntry) int { return cmp.Compare(a.id, b.id) })
+			var pair [2]int
+			for _, ep := range list {
+				switch ep.part {
+				case "first_part":
+					pair[0] = ep.id
+				case "second_part":
+					pair[1] = ep.id
+				}
+			}
+			if pair[0] == 0 && len(list) >= 1 {
+				pair[0] = list[0].id
+			}
+			if pair[1] == 0 && len(list) >= 2 {
+				pair[1] = list[1].id
+			}
+			epIDs[cid] = pair
+		}
+	}
+
+	keepTraining := options["keep_after_training_state"] == true
+	for _, deck := range decks {
+		cards, _ := deck["cards"].([]map[string]any)
+		for _, card := range cards {
+			cid := intField(card, "card_id")
+			if cid <= 0 {
+				continue
+			}
+			uc := userCards[cid]
+			meta := masterByID[cid]
+			cap := rarityCaps[meta.rarity]
+
+			level := intField(uc, "level")
+			skillLevel := intField(uc, "skillLevel")
+			masterRank := intField(uc, "masterRank")
+			defaultImage := strField(uc, "defaultImage")
+
+			hasEpState := uc != nil
+			ep1Read, ep2Read := false, false
+			if uc != nil {
+				eps := sliceOfMap(uc["episodes"])
+				readByEpID := make(map[int]bool, len(eps))
+				for _, ep := range eps {
+					if strField(ep, "scenarioStatus") == "already_read" {
+						readByEpID[intField(ep, "cardEpisodeId")] = true
+					}
+				}
+				pair := epIDs[cid]
+				if pair[0] > 0 {
+					ep1Read = readByEpID[pair[0]]
+				} else if len(eps) >= 1 {
+					ep1Read = strField(eps[0], "scenarioStatus") == "already_read"
+				}
+				if pair[1] > 0 {
+					ep2Read = readByEpID[pair[1]]
+				} else if len(eps) >= 2 {
+					ep2Read = strField(eps[1], "scenarioStatus") == "already_read"
+				}
+			}
+
+			cfg := lookupCardBuildConfig(options, cid, meta.rarity)
+			if deckBoolFlag(cfg, "level_max", "levelMax") {
+				if cap.maxLevel > level {
+					level = cap.maxLevel
+				}
+				if meta.trainable && !keepTraining {
+					defaultImage = "special_training"
+				}
+			}
+			if deckBoolFlag(cfg, "skill_max", "skillMax") && cap.maxSkill > skillLevel {
+				skillLevel = cap.maxSkill
+			}
+			if deckBoolFlag(cfg, "master_max", "masterMax") && cap.maxMaster > masterRank {
+				masterRank = cap.maxMaster
+			}
+			if deckBoolFlag(cfg, "episode_read", "episodeRead") {
+				ep1Read, ep2Read, hasEpState = true, true, true
+			}
+
+			if intField(card, "level") == 0 && level > 0 {
+				card["level"] = level
+			}
+			if intField(card, "skill_level") == 0 && skillLevel > 0 {
+				card["skill_level"] = skillLevel
+			}
+			if card["master_rank"] == nil && (uc != nil || masterRank > 0) {
+				card["master_rank"] = masterRank
+			}
+			if card["default_image"] == nil && defaultImage != "" {
+				card["default_image"] = defaultImage
+			}
+			if card["episode1_read"] == nil && hasEpState {
+				card["episode1_read"] = ep1Read
+			}
+			if card["episode2_read"] == nil && hasEpState {
+				card["episode2_read"] = ep2Read
+			}
+		}
+	}
+}
+
+func lookupCardBuildConfig(options map[string]any, cid int, rarity string) map[string]any {
+	for _, entry := range sliceOfMap(options["single_card_configs"]) {
+		id := intField(entry, "cardId")
+		if id == 0 {
+			id = intField(entry, "card_id")
+		}
+		if id == cid {
+			if sub, ok := entry["config"].(map[string]any); ok {
+				return sub
+			}
+			return entry
+		}
+	}
+	short := strings.TrimPrefix(rarity, "rarity_")
+	if short == "" {
+		return nil
+	}
+	for _, key := range []string{"rarity_" + short + "_config", "rarity" + strings.ToUpper(short[:1]) + short[1:] + "Config"} {
+		switch m := options[key].(type) {
+		case map[string]any:
+			return m
+		case map[string]bool:
+			out := make(map[string]any, len(m))
+			for k, v := range m {
+				out[k] = v
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func deckBoolFlag(cfg map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if b, ok := cfg[key].(bool); ok {
+			return b
+		}
+	}
+	return false
 }

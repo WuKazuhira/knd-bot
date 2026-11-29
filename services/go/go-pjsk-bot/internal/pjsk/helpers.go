@@ -67,17 +67,20 @@ func floatField(m map[string]any, key string) float64 {
 }
 
 func sliceOfMap(v any) []map[string]any {
-	s, ok := v.([]any)
-	if !ok {
+	switch s := v.(type) {
+	case []map[string]any:
+		return s
+	case []any:
+		out := make([]map[string]any, 0, len(s))
+		for _, it := range s {
+			if m, ok := it.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
 		return nil
 	}
-	out := make([]map[string]any, 0, len(s))
-	for _, it := range s {
-		if m, ok := it.(map[string]any); ok {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 func atoiDefault(s string, def int) int {

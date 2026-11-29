@@ -124,11 +124,12 @@ func (f *Fetcher) GetSuite(ctx context.Context, uid string, serverType int) (*Pr
 	return p, nil
 }
 
+// Haruki Suite API 传未知字段（如 userHonorMissions）会直接返回 404，因此仅请求已支持字段。
 func (f *Fetcher) GetDeckSuite(ctx context.Context, uid string, serverType int) (map[string]any, error) {
 	return f.fetchSuite(ctx, uid, serverType, []string{
 		"userGamedata", "userDecks", "userCards", "userAreas", "userCharacters", "userHonors",
 		"userChallengeLiveSoloDecks", "userWorldBloomSupportDecks", "userMysekaiCanvases",
-		"userMysekaiFixtureGameCharacterPerformanceBonuses", "userMysekaiGates", "userProfileHonors", "userHonorMissions", "upload_time",
+		"userMysekaiFixtureGameCharacterPerformanceBonuses", "userMysekaiGates", "userProfileHonors", "upload_time",
 	}, true)
 }
 

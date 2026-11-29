@@ -810,6 +810,31 @@ fn draw_row(
                 (MEDIUM, 11., fg, Mm),
             );
         }
+        let card_level = number(&card["level"]);
+        if card_level > 0 {
+            label(
+                gfx,
+                image,
+                (x, y + 143),
+                &format!("Lv.{card_level}"),
+                (MEDIUM, 11.5, [92, 96, 118], Lm),
+            );
+        }
+        let card_bonus = decimal(&card["event_bonus"]);
+        if card_bonus > 0. {
+            let bonus_text = if (card_bonus - card_bonus.round()).abs() < 0.05 {
+                format!("+{:.0}%", card_bonus)
+            } else {
+                format!("+{card_bonus:.1}%")
+            };
+            label(
+                gfx,
+                image,
+                (x + 80, y + 143),
+                &bonus_text,
+                (MEDIUM, 11.5, BONUS, Rm),
+            );
+        }
     }
     let score = number(&deck["score"]);
     let total_power = number(&deck["total_power"]);
