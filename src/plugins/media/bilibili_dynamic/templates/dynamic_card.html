@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>{{ card_css }}</style>
+</head>
+<body>
+  {% macro render_media(node) -%}
+    {% if node.kind == 'DYNAMIC_TYPE_AV' and node.cover_src %}
+      <div class="rich-card">
+        <div class="rich-cover-wrap">
+          <img src="{{ node.cover_src }}" alt="cover" />
+          <span class="cover-badge-tl">视频投稿</span>
+          {% if node.archive_stat %}
+            <span class="cover-badge-bl">{{ node.archive_stat }}</span>
+          {% endif %}
+          {% if node.duration_text %}
+            <span class="cover-badge-br">{{ node.duration_text }}</span>
+          {% endif %}
+        </div>
+        {% if node.title or node.summary %}
+          <div class="rich-info">
+            {% if node.title %}
+              <div class="rich-title">{{ node.title }}</div>
+            {% endif %}
+            {% if node.summary %}
+              <div class="rich-summary">{{ node.summary }}</div>
+            {% endif %}
+          </div>
+        {% endif %}
+      </div>
+    {% elif node.kind == 'DYNAMIC_TYPE_ARTICLE' and (node.cover_src or node.title) %}
+      <div class="rich-card">
+        {% if node.cover_src %}
+          <div class="rich-cover-wrap">
+            <img src="{{ node.cover_src }}" alt="article-cover" />
+            <span class="cover-badge-tl">专栏文章</span>
+          </div>
+        {% endif %}
+        <div class="rich-info">
+          {% if node.title %}
+            <div class="rich-title">{{ node.title }}</div>
+          {% endif %}
+          {% if node.summary %}
+            <div class="rich-summary">{{ node.summary }}</div>
+          {% endif %}
+        </div>
+      </div>
+    {% else %}
+      {% if node.title %}
+        <div class="rich-card">
+          <div class="rich-info">
+            <div class="rich-title">{{ node.title }}</div>
+            {% if node.summary %}
+              <div class="rich-summary">{{ node.summary }}</div>
+            {% endif %}
+          </div>
+        </div>
+      {% endif %}
+      {% if node.gallery_srcs %}
+        <div class="media-block">
+          {% if node.gallery_srcs | length == 1 %}
+            <div class="gallery-single">
+              <img src="{{ node.gallery_srcs[0] }}" alt="image" />
+            </div>
+          {% else %}
+            {% set cols = 2 if (node.gallery_srcs | length in [2, 4]) else 3 %}
+            <div class="gallery-grid cols-{{ cols }}">
+              {% for src in node.gallery_srcs %}
+                <img src="{{ src }}" alt="image" />
+              {% endfor %}
+            </div>
+          {% endif %}
+        </div>
+      {% endif %}
+    {% endif %}
+  {%- endmacro %}
+
+  <div class="card">
+    <div class="card-inner">
+      <div class="header">
+        <div class="author-wrap">
+          <div class="avatar-box">
+            {% if main.avatar_src %}
+              <img class="avatar" src="{{ main.avatar_src }}" alt="avatar" />
+            {% else %}
+              <div class="avatar">{{ main.name[:1] if main.name else 'B' }}</div>
+            {% endif %}
+            {% if main.official_type in [0, 1] %}
+              <span class="official-badge official-{{ main.official_type }}">V</span>
+            {% endif %}
+          </div>
+          <div class="author-meta">
+            <div class="author-name">{{ main.name }}</div>
+            <div class="sub-meta">{{ published_text }}{% if main.action_text %} · {{ main.action_text }}{% endif %}</div>
+          </div>
+        </div>
+        <span class="type-pill">{{ kind_label }}</span>
+      </div>
+
+      {% if main.topic %}
+        <div class="topic-chip"># {{ main.topic }}</div>
+      {% endif %}
+
+      {% if main.body_text %}
+        <div class="body-text">{{ main.body_text }}</div>
+      {% endif %}
+
+      {{ render_media(main) }}
+
+      {% if orig %}
+        <div class="orig-box">
+          <div class="orig-author">
+            {% if orig.avatar_src %}
+              <img class="orig-avatar" src="{{ orig.avatar_src }}" alt="orig-avatar" />
+            {% else %}
+              <div class="orig-avatar">{{ orig.name[:1] if orig.name else '@' }}</div>
+            {% endif %}
+            <span class="orig-name">@{{ orig.name or '原动态作者' }}</span>
+          </div>
+          {% if orig.topic %}
+            <div class="topic-chip"># {{ orig.topic }}</div>
+          {% endif %}
+          {% if orig.body_text %}
+            <div class="body-text">{{ orig.body_text }}</div>
+          {% endif %}
+          {{ render_media(orig) }}
+        </div>
+      {% endif %}
+
+      <div class="footer">
+        <span>UID {{ uid }}</span>
+        <span>{{ url }}</span>
+      </div>
+    </div>
+    <div class="brand-bar"></div>
+  </div>
+</body>
+</html>

@@ -1,12 +1,14 @@
 import asyncio
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import aiosqlite
 
 from ._api import Dynamic
+
+_DYNAMIC_FIELDS = {f.name for f in fields(Dynamic)}
 
 
 @dataclass
@@ -21,6 +23,27 @@ class Subscription:
     failures: int
     retry_at: int
     skipped: int = 0
+    enable_dynamic: bool = True
+    enable_live: bool = True
+    live_at_all: bool = False
+
+
+@dataclass
+class LiveState:
+    uid: str
+    live_status: int = 0
+    live_time: int = 0
+    room_id: int = 0
+    short_id: int = 0
+    title: str = ''
+    area: str = ''
+    cover: str = ''
+    face: str = ''
+    uname: str = ''
+    updated_at: int = 0
+
+
+_SUBSCRIPTION_FLAG_FIELDS = {'enable_dynamic', 'enable_live', 'live_at_all'}
 
 
 class SubscriptionStore:
@@ -52,6 +75,9 @@ class SubscriptionStore:
                         failures INTEGER NOT NULL DEFAULT 0,
                         retry_at INTEGER NOT NULL DEFAULT 0,
                         skipped INTEGER NOT NULL DEFAULT 0,
+                        enable_dynamic INTEGER NOT NULL DEFAULT 1,
+                        enable_live INTEGER NOT NULL DEFAULT 1,
+                        live_at_all INTEGER NOT NULL DEFAULT 0,
                         UNIQUE(bot_id, group_id, uid)
                     );
                     CREATE TABLE IF NOT EXISTS uid_heads (
@@ -64,10 +90,31 @@ class SubscriptionStore:
                         payload TEXT NOT NULL,
                         PRIMARY KEY(uid, dynamic_id)
                     );
+                    CREATE TABLE IF NOT EXISTS live_states (
+                        uid TEXT PRIMARY KEY,
+                        live_status INTEGER NOT NULL DEFAULT 0,
+                        live_time INTEGER NOT NULL DEFAULT 0,
+                        room_id INTEGER NOT NULL DEFAULT 0,
+                        short_id INTEGER NOT NULL DEFAULT 0,
+                        title TEXT NOT NULL DEFAULT '',
+                        area TEXT NOT NULL DEFAULT '',
+                        cover TEXT NOT NULL DEFAULT '',
+                        face TEXT NOT NULL DEFAULT '',
+                        uname TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL DEFAULT 0
+                    );
                 """)
                 cursor = await conn.execute('PRAGMA table_info(subscriptions)')
-                if 'skipped' not in {row['name'] for row in await cursor.fetchall()}:
-                    await conn.execute('ALTER TABLE subscriptions ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0')
+                cols = {row['name'] for row in await cursor.fetchall()}
+                migrations = [
+                    ('skipped', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('enable_dynamic', 'INTEGER NOT NULL DEFAULT 1'),
+                    ('enable_live', 'INTEGER NOT NULL DEFAULT 1'),
+                    ('live_at_all', 'INTEGER NOT NULL DEFAULT 0'),
+                ]
+                for col_name, col_def in migrations:
+                    if col_name not in cols:
+                        await conn.execute(f'ALTER TABLE subscriptions ADD COLUMN {col_name} {col_def}')
                 await conn.commit()
             except BaseException:
                 await conn.close()
@@ -81,7 +128,16 @@ class SubscriptionStore:
             return None
         data = dict(row)
         data['cursor'] = int(data['cursor'])
+        data['enable_dynamic'] = bool(data.get('enable_dynamic', 1))
+        data['enable_live'] = bool(data.get('enable_live', 1))
+        data['live_at_all'] = bool(data.get('live_at_all', 0))
         return Subscription(**data)
+
+    @staticmethod
+    def _live_state(row):
+        if row is None:
+            return None
+        return LiveState(**dict(row))
 
     async def list_subscriptions(self, bot_id=None, group_id=None):
         async with self._lock:
@@ -145,8 +201,85 @@ class SubscriptionStore:
             if await cursor.fetchone() is None:
                 await conn.execute('DELETE FROM uid_heads WHERE uid = ?', (uid,))
                 await conn.execute('DELETE FROM dynamics WHERE uid = ?', (uid,))
+                await conn.execute('DELETE FROM live_states WHERE uid = ?', (uid,))
             await conn.commit()
             return removed
+
+    async def set_flag(self, bot_id, group_id, uid, field: str, value: bool) -> Subscription | None:
+        if field not in _SUBSCRIPTION_FLAG_FIELDS:
+            raise ValueError(f'不允许的订阅开关字段: {field}')
+        async with self._lock:
+            conn = await self._connect()
+            cursor = await conn.execute(
+                f'UPDATE subscriptions SET {field} = ? WHERE bot_id = ? AND group_id = ? AND uid = ?',
+                (int(bool(value)), str(bot_id), group_id, uid),
+            )
+            await conn.commit()
+            if cursor.rowcount <= 0:
+                return None
+            row_cur = await conn.execute(
+                'SELECT * FROM subscriptions WHERE bot_id = ? AND group_id = ? AND uid = ?',
+                (str(bot_id), group_id, uid),
+            )
+            return self._subscription(await row_cur.fetchone())
+
+    async def get_live_state(self, uid: str) -> LiveState | None:
+        async with self._lock:
+            conn = await self._connect()
+            cursor = await conn.execute('SELECT * FROM live_states WHERE uid = ?', (uid,))
+            return self._live_state(await cursor.fetchone())
+
+    async def list_live_states(self, uids: list[str] | None = None) -> dict[str, LiveState]:
+        async with self._lock:
+            conn = await self._connect()
+            if uids is None:
+                cursor = await conn.execute('SELECT * FROM live_states')
+            else:
+                unique = list(dict.fromkeys(uids))
+                if not unique:
+                    return {}
+                placeholders = ','.join('?' for _ in unique)
+                cursor = await conn.execute(f'SELECT * FROM live_states WHERE uid IN ({placeholders})', unique)
+            rows = await cursor.fetchall()
+            return {row['uid']: self._live_state(row) for row in rows}
+
+    async def upsert_live_state(self, state: LiveState) -> None:
+        async with self._lock:
+            conn = await self._connect()
+            await conn.execute(
+                """
+                INSERT INTO live_states (
+                    uid, live_status, live_time, room_id, short_id, title, area, cover, face, uname, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET
+                    live_status = excluded.live_status,
+                    live_time = excluded.live_time,
+                    room_id = excluded.room_id,
+                    short_id = excluded.short_id,
+                    title = excluded.title,
+                    area = excluded.area,
+                    cover = excluded.cover,
+                    face = excluded.face,
+                    uname = excluded.uname,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    state.uid,
+                    int(state.live_status),
+                    int(state.live_time),
+                    int(state.room_id),
+                    int(state.short_id),
+                    state.title,
+                    state.area,
+                    state.cover,
+                    state.face,
+                    state.uname,
+                    int(state.updated_at),
+                ),
+            )
+            if state.uname:
+                await conn.execute('UPDATE subscriptions SET name = ? WHERE uid = ?', (state.uname, state.uid))
+            await conn.commit()
 
     async def head(self, uid):
         async with self._lock:
@@ -206,7 +339,8 @@ class SubscriptionStore:
             for row in await cursor.fetchall():
                 data = json.loads(row['payload'])
                 data['images'] = tuple(data.get('images', ()))
-                result.append(Dynamic(**data))
+                filtered = {k: v for k, v in data.items() if k in _DYNAMIC_FIELDS}
+                result.append(Dynamic(**filtered))
             return result
 
     async def mark_sent(self, subscription_id, dynamic_id):
@@ -286,6 +420,7 @@ class SubscriptionStore:
                             delete.append((uid, str(identifier)))
                     await conn.executemany('DELETE FROM dynamics WHERE uid = ? AND dynamic_id = ?', delete)
                 await conn.execute('DELETE FROM uid_heads WHERE uid NOT IN (SELECT uid FROM subscriptions)')
+                await conn.execute('DELETE FROM live_states WHERE uid NOT IN (SELECT uid FROM subscriptions)')
                 await conn.commit()
             except BaseException:
                 await conn.rollback()

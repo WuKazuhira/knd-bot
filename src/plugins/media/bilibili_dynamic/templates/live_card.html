@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>{{ card_css }}</style>
+</head>
+<body>
+  <div class="card">
+    <div class="header live-header">
+      <div class="author-wrap">
+        <div class="avatar-box">
+          {% if face_src %}
+            <img class="avatar" src="{{ face_src }}" alt="face" />
+          {% else %}
+            <div class="avatar">{{ name[:1] if name else 'B' }}</div>
+          {% endif %}
+        </div>
+        <div class="author-meta">
+          <div class="author-name">{{ name }}</div>
+          <div class="sub-meta">UID {{ uid }} · 房间号 {{ room_id }}</div>
+        </div>
+      </div>
+      <span class="live-pill"><span class="live-dot"></span>LIVE 直播中</span>
+    </div>
+
+    <div class="card-inner">
+      {% if cover_src %}
+        <div class="rich-card" style="margin-top: 0;">
+          <div class="rich-cover-wrap">
+            <img src="{{ cover_src }}" alt="live-cover" />
+            {% if area_text %}
+              <span class="cover-badge-tl">{{ area_text }}</span>
+            {% endif %}
+            {% if start_text %}
+              <span class="cover-badge-br">开播于 {{ start_text }}</span>
+            {% endif %}
+          </div>
+        </div>
+      {% endif %}
+
+      <div class="live-title" style="margin-top: {{ '14px' if cover_src else '0' }};">{{ title }}</div>
+
+      <div class="live-room-meta">
+        {% if area_text %}
+          <span class="meta-chip">分区：{{ area_text }}</span>
+        {% endif %}
+        {% if start_text %}
+          <span class="meta-chip">开播时间：{{ start_text }}</span>
+        {% endif %}
+      </div>
+
+      <div class="footer">
+        <span>点击右侧链接进入直播间</span>
+        <span>{{ url }}</span>
+      </div>
+    </div>
+    <div class="brand-bar"></div>
+  </div>
+</body>
+</html>
