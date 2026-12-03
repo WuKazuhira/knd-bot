@@ -708,6 +708,15 @@ impl Renderer for EventCatalog {
         .await?
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
+        // 释放活动列表筛选阶段产生的临时索引与 JSON 树后再分配大画布，降低峰值内存
+        drop(indexed_cards);
+        drop(links);
+        drop(bonuses);
+        drop(teams);
+        drop(event_cards);
+        drop(cards);
+        drop(units);
+        drop(translation);
         let server_name = server_name.to_uppercase();
         let root = ctx.app.paths.static_dir.clone();
         render_jpeg(ctx.gfx()?, 70, false, move |gfx| {
@@ -719,7 +728,7 @@ impl Renderer for EventCatalog {
 
 struct CatalogPanel {
     entry: CatalogEntry,
-    banner: Option<Arc<RgbaImage>>,
+    banner: Option<RgbaImage>,
     teams: Vec<(String, Option<Arc<RgbaImage>>)>,
     cards: Vec<(i64, Option<RgbaImage>)>,
 }
@@ -736,7 +745,14 @@ async fn load_panel(
         server,
         bundle: string(&entry.event["assetbundleName"]),
     };
-    let banner = assets.load(&[("story", "banner_event_story.png")]).await?;
+    let banner = assets
+        .load(&[("story", "banner_event_story.png")])
+        .await?
+        .map(|image| {
+            image::DynamicImage::ImageRgba8((*image).clone())
+                .resize_to_fill(286, 112, imageops::FilterType::Lanczos3)
+                .into_rgba8()
+        });
     let mut teams = Vec::new();
     if entry.event["eventType"] == "cheerful_carnival" {
         for team in &entry.teams {
@@ -901,14 +917,7 @@ fn draw_entry(gfx: &GfxContext, panel: &mut RgbaImage, root: &Path, assets: Cata
         cards,
     } = assets;
     let event = &entry.event;
-    let banner = banner.map_or_else(
-        || RgbaImage::from_pixel(286, 112, rgba([232, 232, 238], 255)),
-        |image| {
-            image::DynamicImage::ImageRgba8((*image).clone())
-                .resize_to_fill(286, 112, imageops::FilterType::Lanczos3)
-                .into_rgba8()
-        },
-    );
+    let banner = banner.unwrap_or_else(|| RgbaImage::from_pixel(286, 112, rgba([232, 232, 238], 255)));
     paste_round_image(&gfx.cache, panel, &banner, (22, 52), (286, 112), 18);
     rounded_panel_overlay(
         gfx,

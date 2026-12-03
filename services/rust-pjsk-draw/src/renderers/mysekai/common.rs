@@ -587,7 +587,8 @@ fn public_address(address: IpAddr) -> bool {
                 || a >= 224
                 || a == 100 && (64..=127).contains(&b)
                 || a == 192 && b == 0 && matches!(c, 0 | 2)
-                || a == 198 && matches!(b, 18 | 19))
+                // Allow 198.18.0.0/16 used by Mihomo/Clash TUN fake-ip DNS while keeping 198.19.0.0/16 blocked.
+                || a == 198 && b == 19)
         }
         IpAddr::V6(ip) => {
             let segments = ip.segments();
@@ -782,6 +783,7 @@ jp:
             "169.254.169.254",
             "100.64.1.1",
             "192.168.1.2",
+            "198.19.0.1",
             "::1",
             "::ffff:8.8.8.8",
             "fc00::1",
@@ -789,6 +791,7 @@ jp:
             assert!(!public_address(address.parse().unwrap()));
         }
         assert!(public_address("8.8.8.8".parse().unwrap()));
+        assert!(public_address("198.18.0.14".parse().unwrap()));
         assert!(normalize("mysekai/../elsewhere").is_none());
     }
 

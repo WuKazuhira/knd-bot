@@ -7,6 +7,10 @@ x-build-proxy-args: &build-proxy-args
   ALL_PROXY: ${BUILD_ALL_PROXY:-}
   NO_PROXY: ${BUILD_NO_PROXY:-localhost,127.0.0.1,::1,.cn,.com.cn,mirrors.aliyun.com,goproxy.cn,postgres,kndbot,chromium,kndbot-chromium,pjsk-helper,pjsk-draw,allium-deck-server,deck-recommender,host.docker.internal}
 
+x-default-dns: &default-dns
+  - 223.6.6.6
+  - 120.53.53.53
+
 services:
   postgres:
     image: postgres:16
@@ -42,6 +46,7 @@ services:
     shm_size: ${CHROMIUM_SHM_SIZE:-512mb}
     security_opt:
       - seccomp=unconfined
+    dns: *default-dns
     extra_hosts:
       - host.docker.internal:host-gateway
     # 与 kndbot 挂载相同路径，供浏览器直接读取模板和字体
@@ -141,7 +146,7 @@ services:
     container_name: ${KND_PREFIX:-kndbot}-pjsk-draw
     user: "${KND_UID:-0}:${KND_GID:-0}"
     restart: unless-stopped
-    mem_limit: ${PJSK_DRAW_MEM_LIMIT:-512m}
+    mem_limit: ${PJSK_DRAW_MEM_LIMIT:-1024m}
     working_dir: /app
     depends_on:
       pjsk-helper:
@@ -159,6 +164,7 @@ services:
       PJSK_HELPER_URL: ${PJSK_HELPER_URL:-http://pjsk-helper:8000}
       RUST_LOG: ${PJSK_DRAW_RUST_LOG:-info}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,pjsk-helper,pjsk-draw},host.docker.internal
+    dns: *default-dns
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
@@ -240,6 +246,7 @@ services:
       PJSKBOT_HARUKI_3D_ENGINE_URL: ${PJSKBOT_HARUKI_3D_ENGINE_URL-http://haruki-3d-engine:8080}
       PJSKBOT_HARUKI_3D_RUNTIME_ROOT: /data/haruki-3d/jp
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,postgres,kndbot,chromium,kndbot-chromium,pjsk-helper,pjsk-draw,haruki-3d-engine,allium-deck-server,deck-recommender},host.docker.internal
+    dns: *default-dns
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
@@ -287,6 +294,7 @@ services:
       HTTP_PROXY: ${PJSK_HELPER_HTTP_PROXY:-${KND_GO_PROXY:-}}
       HTTPS_PROXY: ${PJSK_HELPER_HTTPS_PROXY:-${KND_GO_PROXY:-}}
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,postgres,kndbot,chromium,kndbot-chromium,pjsk-helper,pjsk-draw,haruki-3d-engine,allium-deck-server,deck-recommender},host.docker.internal
+    dns: *default-dns
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:
