@@ -47,16 +47,6 @@
         </div>
       </div>
     {% else %}
-      {% if node.title %}
-        <div class="rich-card">
-          <div class="rich-info">
-            <div class="rich-title">{{ node.title }}</div>
-            {% if node.summary %}
-              <div class="rich-summary">{{ node.summary }}</div>
-            {% endif %}
-          </div>
-        </div>
-      {% endif %}
       {% if node.gallery_srcs %}
         <div class="media-block">
           {% if node.gallery_srcs | length == 1 %}
@@ -102,6 +92,10 @@
         <div class="topic-chip"># {{ main.topic }}</div>
       {% endif %}
 
+      {% if main.title and main.kind not in ['DYNAMIC_TYPE_AV', 'DYNAMIC_TYPE_ARTICLE'] %}
+        <div class="opus-title">{{ main.title }}</div>
+      {% endif %}
+
       {% if main.body_text %}
         <div class="body-text">{{ main.body_text }}</div>
       {% endif %}
@@ -120,6 +114,9 @@
           </div>
           {% if orig.topic %}
             <div class="topic-chip"># {{ orig.topic }}</div>
+          {% endif %}
+          {% if orig.title and orig.kind not in ['DYNAMIC_TYPE_AV', 'DYNAMIC_TYPE_ARTICLE'] %}
+            <div class="opus-title">{{ orig.title }}</div>
           {% endif %}
           {% if orig.body_text %}
             <div class="body-text">{{ orig.body_text }}</div>

@@ -168,6 +168,19 @@ body {
   word-break: break-word;
 }
 
+.opus-title {
+  margin-top: 12px;
+  font-size: 16.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  color: #18191c;
+  word-break: break-word;
+}
+
+.opus-title + .body-text {
+  margin-top: 8px;
+}
+
 .media-block {
   margin-top: 14px;
 }
@@ -324,6 +337,15 @@ body {
   margin-top: 8px;
   font-size: 14px;
   color: #36393f;
+}
+
+.orig-box .opus-title {
+  margin-top: 8px;
+  font-size: 15px;
+}
+
+.orig-box .opus-title + .body-text {
+  margin-top: 6px;
 }
 
 .live-title {

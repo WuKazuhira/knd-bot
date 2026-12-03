@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import httpx
 
 _ENDPOINT = 'https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space'
+_DETAIL_ENDPOINT = 'https://api.bilibili.com/x/polymer/web-dynamic/v1/detail'
 _LIVE_BATCH_ENDPOINT = 'https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids'
 _LIVE_ROOM_INFO_ENDPOINT = 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom'
 _KINDS = {
@@ -389,6 +390,17 @@ def _parse(item: dict, uid: str) -> Dynamic | None:
     )
 
 
+def _needs_opus_detail(dynamic: Dynamic) -> bool:
+    """判断动态是否被列表接口降级成无正文的旧版图文，需要补拉 detail。"""
+    if dynamic.kind in ('DYNAMIC_TYPE_DRAW', 'DYNAMIC_TYPE_WORD'):
+        return not dynamic.desc and not dynamic.summary
+    if dynamic.kind == 'DYNAMIC_TYPE_FORWARD' and isinstance(dynamic.orig, dict):
+        orig_kind = dynamic.orig.get('kind') or ''
+        if orig_kind in ('DYNAMIC_TYPE_DRAW', 'DYNAMIC_TYPE_WORD'):
+            return not dynamic.orig.get('desc') and not dynamic.orig.get('summary')
+    return False
+
+
 def _pinned(item: dict) -> bool:
     tag = _object(item.get('modules')).get('module_tag')
     if tag is None:
@@ -529,6 +541,34 @@ class DynamicClient:
         except Exception:
             return '', ''
 
+    async def _fetch_opus_detail(self, dynamic: Dynamic, uid: str) -> Dynamic:
+        try:
+            response = await self._get_client().get(
+                _DETAIL_ENDPOINT,
+                params={'id': str(dynamic.id), 'features': 'itemOpusStyle'},
+                headers={'Referer': dynamic.url},
+            )
+            if response.status_code != 200:
+                return dynamic
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get('code') != 0:
+                return dynamic
+            raw_item = (payload.get('data') or {}).get('item')
+            if not isinstance(raw_item, dict):
+                return dynamic
+            hydrated = _parse(raw_item, uid)
+            if hydrated is None:
+                return dynamic
+            if not hydrated.images and dynamic.images:
+                hydrated.images = dynamic.images
+            if not hydrated.topic and dynamic.topic:
+                hydrated.topic = dynamic.topic
+            if not hydrated.pub_action and dynamic.pub_action:
+                hydrated.pub_action = dynamic.pub_action
+            return hydrated
+        except Exception:
+            return dynamic
+
     async def fetch(self, uid: str, after_id: int | None = None) -> list[Dynamic]:
         uid = parse_uid(uid)
         if uid is None:
@@ -591,7 +631,12 @@ class DynamicClient:
                 if dynamic is not None and (after_id is None or dynamic.id > after_id):
                     found[dynamic.id] = dynamic
             if after_id in (None, 0) or covered or not has_more:
-                return DynamicBatch(sorted(found.values(), key=lambda dynamic: dynamic.id), high_watermark)
+                ordered = sorted(found.values(), key=lambda dynamic: dynamic.id)
+                if after_id:
+                    for idx, dyn in enumerate(ordered):
+                        if _needs_opus_detail(dyn):
+                            ordered[idx] = await self._fetch_opus_detail(dyn, uid)
+                return DynamicBatch(ordered, high_watermark)
             next_offset = data.get('offset')
             if not isinstance(next_offset, str) or not next_offset or next_offset in seen_offsets:
                 raise _invalid()
