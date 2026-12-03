@@ -98,8 +98,10 @@ func NewSkModule(md *masterdata.Loader, s *skstore.Store, d *draw.Client, foreca
 }
 
 func (m *SkModule) Register(r *router.Router) {
-	r.RegisterNumericSuffix("sks", []string{"时速", "sk时速", "日速", "sk日速", "半日速", "sk半日速"}, m.handleSpeed)
-	r.RegisterNumericSuffix("skl", []string{"排名线", "sk排名线", "sk线"}, m.handleLine)
+	r.RegisterNumericSuffix("sks", []string{
+		"时速", "sk时速", "日速", "sk日速", "半日速", "sk半日速",
+		"skl", "排名线", "sk排名线", "sk线",
+	}, m.handleSpeed)
 	if m.forecast != nil {
 		r.RegisterNumericSuffix("sk预测", []string{"活动预测", "skp", "ycx", "ycxall", "lsycx"}, m.handleForecast)
 		r.RegisterNumericSuffix("ycx曲线", []string{"sk预测曲线", "活动预测曲线"}, m.handleForecastCurve)
@@ -121,12 +123,38 @@ func (m *SkModule) Register(r *router.Router) {
 func speedPeriod(rawCmd string) (periodHours int, header, unit, title string) {
 	switch {
 	case strings.Contains(rawCmd, "半日速"):
-		return 12, "半日速", "万/半日", "近12小时半日速"
+		return 12, "半日速", "万/半日", "榜线与半日速"
 	case strings.Contains(rawCmd, "日速"):
-		return 24, "日速", "万/日", "近24小时日速"
+		return 24, "日速", "万/日", "榜线与日速"
 	default:
-		return 1, "时速", "万/h", "近1小时时速"
+		return 1, "时速", "万/h", "榜线与时速"
 	}
+}
+
+func isEventStarted(events []map[string]any, eventID int, nowMS int64) bool {
+	baseID := baseEventID(eventID)
+	for _, e := range events {
+		if intField(e, "id") == baseID {
+			return int64(intField(e, "startAt")) <= nowMS
+		}
+	}
+	return false
+}
+
+func freshestUpdateMinutes(now time.Time, rows []skranking.Ranking) int {
+	if len(rows) == 0 {
+		return 0
+	}
+	best := int(now.Sub(rows[0].Time).Minutes())
+	for _, r := range rows[1:] {
+		if mins := int(now.Sub(r.Time).Minutes()); mins < best {
+			best = mins
+		}
+	}
+	if best < 0 {
+		return 0
+	}
+	return best
 }
 
 func (m *SkModule) handleSpeed(ctx context.Context, req router.Request) *onebot.ActionRequest {
@@ -137,8 +165,9 @@ func (m *SkModule) handleSpeed(ctx context.Context, req router.Request) *onebot.
 	if err != nil {
 		return onebot.ReplyText(req.Event, errBug, false)
 	}
-	eventID := currentEventID(events, time.Now().UnixMilli())
-	if eventID == 0 {
+	nowMS := time.Now().UnixMilli()
+	eventID := currentEventID(events, nowMS)
+	if eventID == 0 || !isEventStarted(events, eventID, nowMS) {
 		return onebot.ReplyText(req.Event, "当前没有进行中的活动", false)
 	}
 
@@ -154,7 +183,7 @@ func (m *SkModule) handleSpeed(ctx context.Context, req router.Request) *onebot.
 
 	ranks := skranking.ParseRankArgs(arg, skranking.RankLevels, 20)
 	if ranks == nil {
-		return onebot.ReplyText(req.Event, "请输入有效的排名（如1000、100 1000或100-110）", false)
+		return onebot.ReplyText(req.Event, "请输入有效的排名（如1000、100 1000或1-20）", false)
 	}
 
 	periodHours, header, unit, title := speedPeriod(strings.ToLower(req.RawCmd))
@@ -171,73 +200,6 @@ func (m *SkModule) handleSpeed(ctx context.Context, req router.Request) *onebot.
 	}
 
 	now := time.Now()
-	older, err := m.store.QueryFirstRankingAfter(ctx, region, eventID, now.Add(-time.Duration(periodHours)*time.Hour), ranks)
-	if err != nil {
-		return onebot.ReplyText(req.Event, errBug, false)
-	}
-	latest, err := m.store.QueryLatestRanking(ctx, region, eventID, ranks)
-	if err != nil {
-		return onebot.ReplyText(req.Event, errBug, false)
-	}
-	if len(older) == 0 || len(latest) == 0 {
-		return onebot.ReplyText(req.Event, fmt.Sprintf("缺少足够的历史数据计算%s！", header), false)
-	}
-
-	rows := skranking.BuildRankTableData(latest, older, periodSeconds)
-	updateMinutesAgo := int(now.Sub(latest[0].Time).Minutes())
-
-	img, err := m.draw.Render(ctx, "sk_rank_table", map[string]any{
-		"title":              titlePrefix + title,
-		"ranks_data":         rows,
-		"update_minutes_ago": updateMinutesAgo,
-		"speed_header":       header,
-		"speed_unit":         unit,
-	})
-	if err != nil {
-		return onebot.ReplyText(req.Event, errBug, false)
-	}
-	return onebot.ReplyImage(req.Event, base64Encode(img))
-}
-
-func (m *SkModule) handleLine(ctx context.Context, req router.Request) *onebot.ActionRequest {
-	server := int(req.Server)
-	region := serverCode(server)
-
-	events, err := m.md.Load("events.json", server)
-	if err != nil {
-		return onebot.ReplyText(req.Event, errBug, false)
-	}
-	eventID := currentEventID(events, time.Now().UnixMilli())
-	if eventID == 0 {
-		return onebot.ReplyText(req.Event, "当前没有进行中的活动", false)
-	}
-
-	arg := req.Arg
-	titlePrefix := fmt.Sprintf("【%s-%d】", strings.ToUpper(region), eventID)
-	var chapter map[string]any
-	if wlID, rest, selected := m.resolveWLQueryEventID(server, req.Arg, eventID); selected != nil {
-		eventID = wlID
-		arg = rest
-		chapter = selected
-		titlePrefix = fmt.Sprintf("【%s-%d-第%d章单榜】", strings.ToUpper(region), eventID%wlEventIDFactor, intField(chapter, "chapterNo"))
-	}
-
-	// skl 默认从 T50 开始查，显式传数字可查任意排名
-	ranks := skranking.ParseRankArgs(arg, rankLevelsFrom(50), 20)
-	if ranks == nil {
-		return onebot.ReplyText(req.Event, "请输入有效的排名（如1000、100 1000或100-110）", false)
-	}
-
-	if shouldRenderWLRankTable(req.RawCmd, chapter) && isWorldBloomEvent(events, eventID) {
-		chapters := m.wlChaptersForEvents(server, events, eventID)
-		if len(chapters) > 0 {
-			return m.renderWLRankTable(ctx, req, region, baseEventID(eventID), chapters, ranks,
-				0, 3600,
-				fmt.Sprintf("【%s-%d】WL排名线", strings.ToUpper(region), baseEventID(eventID)),
-				"score", "分数", "")
-		}
-	}
-
 	latest, err := m.store.QueryLatestRanking(ctx, region, eventID, ranks)
 	if err != nil {
 		return onebot.ReplyText(req.Event, errBug, false)
@@ -245,20 +207,32 @@ func (m *SkModule) handleLine(ctx context.Context, req router.Request) *onebot.A
 	if len(latest) == 0 {
 		return onebot.ReplyText(req.Event, "缺少榜线数据！", false)
 	}
-
-	rows := make([]skranking.RankTableRow, 0, len(latest))
-	for _, r := range latest {
-		rows = append(rows, skranking.RankTableRow{Rank: r.Rank, Score: r.Score})
+	older, err := m.store.QueryFirstRankingAfter(ctx, region, eventID, now.Add(-time.Duration(periodHours)*time.Hour), ranks)
+	if err != nil {
+		return onebot.ReplyText(req.Event, errBug, false)
 	}
-	now := time.Now()
-	updateMinutesAgo := int(now.Sub(latest[0].Time).Minutes())
+	prevOlder, _ := m.store.QueryFirstRankingAfter(ctx, region, eventID, now.Add(-time.Duration(2*periodHours)*time.Hour), ranks)
+
+	rows := skranking.BuildRankTableDataWithPrev(latest, older, prevOlder, periodSeconds)
+	updateMinutesAgo := freshestUpdateMinutes(now, latest)
+	bannerEventID := baseEventID(eventID)
+	remainText := formatEventRemaining(events, bannerEventID)
+	if chapter != nil {
+		if agg := int64(intField(chapter, "aggregateAt")); agg > 0 {
+			remainText = formatRemainingMS(agg)
+		}
+	}
 
 	img, err := m.draw.Render(ctx, "sk_rank_table", map[string]any{
-		"title":              titlePrefix + "排名线",
+		"title":              titlePrefix + title,
 		"ranks_data":         rows,
 		"update_minutes_ago": updateMinutesAgo,
-		"speed_header":       "分数",
-		"speed_unit":         "",
+		"speed_header":       header,
+		"speed_unit":         unit,
+		"event_id":           bannerEventID,
+		"event_name":         eventNameByID(events, bannerEventID),
+		"remain_text":        remainText,
+		"pjsk_type":          server,
 	})
 	if err != nil {
 		return onebot.ReplyText(req.Event, errBug, false)
@@ -971,6 +945,7 @@ func (m *SkModule) renderWLRankTable(ctx context.Context, req router.Request, re
 		}
 		return onebot.ReplyText(req.Event, "缺少榜线数据！", false)
 	}
+	events, _ := m.md.Load("events.json", int(req.Server))
 	img, err := m.draw.Render(ctx, "sk_wl_rank_table", map[string]any{
 		"title":              title,
 		"chapters":           chapters,
@@ -979,6 +954,10 @@ func (m *SkModule) renderWLRankTable(ctx context.Context, req router.Request, re
 		"value_mode":         valueMode,
 		"value_header":       valueHeader,
 		"value_unit":         valueUnit,
+		"event_id":           baseID,
+		"event_name":         eventNameByID(events, baseID),
+		"remain_text":        formatEventRemaining(events, baseID),
+		"pjsk_type":          int(req.Server),
 	})
 	if err != nil {
 		return onebot.ReplyText(req.Event, errBug, false)
@@ -1245,24 +1224,30 @@ func eventTimeRange(events []map[string]any, eventID int, history map[string][][
 	return now - 3600, now
 }
 
+func formatRemainingMS(agg int64) string {
+	if agg <= 0 {
+		return "未知"
+	}
+	remain := agg/1000 - time.Now().Unix()
+	if remain <= 0 {
+		return "已结束"
+	}
+	days := remain / 86400
+	hours := (remain % 86400) / 3600
+	minutes := (remain % 3600) / 60
+	if days > 0 {
+		return fmt.Sprintf("%d天%d小时", days, hours)
+	}
+	if hours > 0 {
+		return fmt.Sprintf("%d小时%d分钟", hours, minutes)
+	}
+	return fmt.Sprintf("%d分钟", minutes)
+}
+
 func formatEventRemaining(events []map[string]any, eventID int) string {
 	for _, ev := range events {
 		if intField(ev, "id") == eventID {
-			agg := int64(intField(ev, "aggregateAt"))
-			if agg == 0 {
-				return "未知"
-			}
-			remain := agg/1000 - time.Now().Unix()
-			if remain <= 0 {
-				return "已结束"
-			}
-			days := remain / 86400
-			hours := (remain % 86400) / 3600
-			minutes := (remain % 3600) / 60
-			if days > 0 {
-				return fmt.Sprintf("%d天%d小时", days, hours)
-			}
-			return fmt.Sprintf("%d小时%d分钟", hours, minutes)
+			return formatRemainingMS(int64(intField(ev, "aggregateAt")))
 		}
 	}
 	return "未知"

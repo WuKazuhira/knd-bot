@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::components::ui::{get_pjsk_event_banner, paste_round_image};
 use crate::core::{RenderOutput, RenderRequestContext, Renderer, Result};
 use crate::gfx::{
     GfxContext, RenderContextGfxExt, TextAnchor,
@@ -330,6 +331,24 @@ fn score(value: f64) -> String {
     }
 }
 
+fn score_wan(value: f64) -> String {
+    if value == 0.0 {
+        "-".into()
+    } else {
+        format!("{:.2}", value / 10000.0)
+    }
+}
+
+fn intensity_color(intensity: &str) -> Color {
+    match intensity {
+        "竞争激烈↑↑" => [205, 45, 75],
+        "增速上升↑" => [205, 95, 35],
+        "增速下降↓" => [45, 125, 175],
+        "增速骤降↓↓" => [35, 85, 165],
+        _ => MUTED,
+    }
+}
+
 fn speed(value: &Value, unit: &str) -> String {
     if value.is_null() {
         "-".into()
@@ -481,11 +500,38 @@ impl Renderer for Sk {
         } else {
             None
         };
+        let (event_banner, resolved_event_name) =
+            if matches!(task, Self::RankTable | Self::WlRankTable)
+                && number(&payload["event_id"]) > 0
+            {
+                get_pjsk_event_banner(
+                    ctx,
+                    number(&payload["pjsk_type"]) as i32,
+                    number(&payload["event_id"]),
+                )
+                .await
+            } else {
+                (None, String::new())
+            };
         render_jpeg(ctx.gfx()?, 88, true, move |gfx| match task {
             Self::Single => single(gfx, &payload, team_image.as_deref()),
             Self::Multi => multi(gfx, &payload),
-            Self::RankTable => rank_table(gfx, &payload, &root, false),
-            Self::WlRankTable => rank_table(gfx, &payload, &root, true),
+            Self::RankTable => rank_table(
+                gfx,
+                &payload,
+                &root,
+                false,
+                event_banner.as_ref(),
+                &resolved_event_name,
+            ),
+            Self::WlRankTable => rank_table(
+                gfx,
+                &payload,
+                &root,
+                true,
+                event_banner.as_ref(),
+                &resolved_event_name,
+            ),
             Self::Forecast => forecast(gfx, &payload, &root, false),
             Self::WlForecast => forecast(gfx, &payload, &root, true),
             Self::ForecastCurve => forecast_curve(gfx, &payload),
@@ -691,8 +737,26 @@ fn multi(gfx: &GfxContext, p: &Value) -> RgbaImage {
     c.image
 }
 
-fn rank_table(gfx: &GfxContext, p: &Value, root: &Path, wl: bool) -> RgbaImage {
+fn rank_table(
+    gfx: &GfxContext,
+    p: &Value,
+    root: &Path,
+    wl: bool,
+    event_banner: Option<&RgbaImage>,
+    resolved_event_name: &str,
+) -> RgbaImage {
     let title = string(&p["title"]);
+    let remain = string(&p["remain_text"]);
+    let countdown = if remain.is_empty() || remain == "未知" {
+        String::new()
+    } else if remain == "已结束" {
+        "活动已结束".to_owned()
+    } else {
+        format!("剩余 {remain}")
+    };
+    let event_name = fallback(&p["event_name"], resolved_event_name);
+    let has_banner = event_banner.is_some();
+    let has_meta = has_banner || !countdown.is_empty();
     let chapters = if wl { rows(&p["chapters"]) } else { &[] };
     let data = rows(&p[if wl { "rows" } else { "ranks_data" }]);
     let size = if wl { 16 } else { 18 };
@@ -700,9 +764,12 @@ fn rank_table(gfx: &GfxContext, p: &Value, root: &Path, wl: bool) -> RgbaImage {
     let mut heads = if wl {
         vec!["排名".to_owned(), format!("总榜{value_header}")]
     } else {
-        ["排名", "实时分数", fallback(&p["speed_header"], "时速")]
-            .map(str::to_owned)
-            .to_vec()
+        vec![
+            "排名".to_owned(),
+            "实时分数(万)".to_owned(),
+            fallback(&p["speed_header"], "时速").to_owned(),
+            "激烈程度".to_owned(),
+        ]
     };
     heads.extend(
         chapters
@@ -713,7 +780,11 @@ fn rank_table(gfx: &GfxContext, p: &Value, root: &Path, wl: bool) -> RgbaImage {
     let data: Vec<_> = data
         .iter()
         .map(|r| {
-            let mut values = vec![format!("T{}", number(&r["rank"]))];
+            let mut row = vec![Cell::new(
+                format!("T{}", number(&r["rank"])),
+                Font(MEDIUM, size as f32),
+                TEXT,
+            )];
             if wl {
                 let format = |v: &Value| {
                     if string(&p["value_mode"]) == "speed" {
@@ -722,23 +793,48 @@ fn rank_table(gfx: &GfxContext, p: &Value, root: &Path, wl: bool) -> RgbaImage {
                         score(decimal(&v["score"]))
                     }
                 };
-                values.push(format(&r["total"]));
+                row.push(Cell::new(
+                    format(&r["total"]),
+                    Font(MEDIUM, size as f32),
+                    TEXT,
+                ));
                 let by_chapter = int_map(&r["chapters"]);
-                values.extend(chapters.iter().map(|ch| {
-                    format(
-                        by_chapter
-                            .get(&number(&ch["chapterNo"]))
-                            .copied()
-                            .unwrap_or(&Value::Null),
+                row.extend(chapters.iter().map(|ch| {
+                    Cell::new(
+                        format(
+                            by_chapter
+                                .get(&number(&ch["chapterNo"]))
+                                .copied()
+                                .unwrap_or(&Value::Null),
+                        ),
+                        Font(MEDIUM, size as f32),
+                        TEXT,
                     )
                 }));
             } else {
-                values.extend([
-                    score(decimal(&r["score"])),
+                let intensity_raw = string(&r["intensity"]);
+                let intensity_text = if intensity_raw.is_empty() {
+                    "-"
+                } else {
+                    intensity_raw
+                };
+                row.push(Cell::new(
+                    score_wan(decimal(&r["score"])),
+                    Font(MEDIUM, size as f32),
+                    TEXT,
+                ));
+                row.push(Cell::new(
                     speed(&r["speed"], fallback(&p["speed_unit"], "万/h")),
-                ]);
+                    Font(MEDIUM, size as f32),
+                    TEXT,
+                ));
+                row.push(Cell::new(
+                    intensity_text,
+                    Font(MEDIUM, size as f32),
+                    intensity_color(intensity_raw),
+                ));
             }
-            cells(values, Font(MEDIUM, size as f32), TEXT)
+            row
         })
         .collect();
     let mut widths = if wl {
@@ -747,58 +843,117 @@ fn rank_table(gfx: &GfxContext, p: &Value, root: &Path, wl: bool) -> RgbaImage {
             .chain(std::iter::repeat_n(104, chapters.len()))
             .collect()
     } else {
-        columns(gfx, std::iter::once(&header).chain(&data), 3, 20)
+        columns(gfx, std::iter::once(&header).chain(&data), 4, 18)
     };
     let table_w: i32 = widths.iter().sum();
-    let content = if wl {
+    let mut content = if wl {
         table_w.max(620)
     } else {
         table_w
-            .max(520)
-            .max(width(gfx, title, Font(BOLD, 22.0)) + 40)
+            .max(600)
+            .max(width(gfx, title, Font(BOLD, 22.0)) + 200)
     };
+    if has_banner {
+        content = content
+            .max(660)
+            .max(260 + width(gfx, title, Font(BOLD, 22.0)) + 165);
+    }
+    let (header_card_h, table_y) = if has_banner {
+        (106, 132)
+    } else if has_meta {
+        (84, 110)
+    } else {
+        (58, 84)
+    };
+    let extra_h = table_y - 84;
     let (header_h, row_h) = if wl { (52, 38) } else { (44, 40) };
     let mut c = Canvas::new(
         gfx,
         content + 36,
-        144 + header_h + row_h * data.len() as i32,
+        144 + extra_h + header_h + row_h * data.len() as i32,
     );
     let ago = number(&p["update_minutes_ago"]);
     let small = Font(MEDIUM, 12.0);
-    if wl {
+    if !has_meta && wl {
         c.title(title, "WL总榜+单榜", 18, 58, 22.0, 12.0);
     } else {
         let right = c.width - 18;
-        c.panel((18, 18, right, 76), 22, (WHITE, 222), Some((WHITE, 220)));
-        c.rect((36, 34, 98, 40), 3, PINK, None);
+        c.panel(
+            (18, 18, right, 18 + header_card_h),
+            22,
+            (WHITE, 222),
+            Some((WHITE, 220)),
+        );
+        let text_x = if let Some(banner) = event_banner {
+            let filled = image::DynamicImage::ImageRgba8(banner.clone())
+                .resize_to_fill(214, 84, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            paste_round_image(&gfx.cache, &mut c.image, &filled, (30, 29), (214, 84), 14);
+            260
+        } else {
+            38
+        };
+        c.rect((text_x, 30, text_x + 60, 36), 3, PINK, None);
         c.text(
-            (38, 55),
-            &c.fit(title, Font(BOLD, 22.0), content - 190),
+            (text_x, 52),
+            &c.fit(title, Font(BOLD, 22.0), right - text_x - 148),
             Font(BOLD, 22.0),
             TEXT,
             Lm,
         );
-        let update = if ago > 0 {
+        let top_badge = if wl {
+            "WL总榜+单榜".to_owned()
+        } else if ago > 0 {
             format!("{ago} 分钟前")
         } else {
             "刚刚更新".into()
         };
         c.chip(
-            (right - 132, 34, right - 14, 62),
-            &update,
+            (right - 132, 29, right - 14, 57),
+            &top_badge,
             small,
             CHIP,
             MUTED,
             Mm,
         );
+        if has_meta {
+            let row2_top = 18 + header_card_h - 46;
+            let row2_mid = row2_top + 15;
+            let mut name_max_w = right - text_x - 16;
+            if !countdown.is_empty() {
+                let cd_font = Font(BOLD, 13.0);
+                let cd_w = (width(gfx, &countdown, cd_font) + 28).max(118);
+                c.chip(
+                    (right - cd_w - 14, row2_top, right - 14, row2_top + 30),
+                    &countdown,
+                    cd_font,
+                    CHIP,
+                    ACCENT,
+                    Mm,
+                );
+                name_max_w = (right - cd_w - 26 - text_x).max(60);
+            }
+            if !event_name.is_empty() {
+                let sub_font = Font(MEDIUM, 15.0);
+                c.text(
+                    (text_x, row2_mid),
+                    &c.fit(event_name, sub_font, name_max_w),
+                    sub_font,
+                    MUTED,
+                    Lm,
+                );
+            }
+        }
     }
-    let mut y = 84;
+    let mut y = table_y;
     table_panel(&mut c, y, if wl { 140 } else { 132 });
     let (left, right) = if wl {
         let left = 18 + (content - table_w) / 2;
         (left, left + table_w)
     } else {
-        widths[2] += (content - table_w - 20).max(0);
+        if let Some(last) = widths.last_mut() {
+            *last += (content - table_w - 20).max(0);
+        }
         (28, c.width - 28)
     };
     let table = TableRow {
@@ -2033,9 +2188,9 @@ mod tests {
             ),
             (
                 Sk::RankTable,
-                json!({"title":"实时榜线","ranks_data":[{"rank":10,"score":120000,"speed":0},
-                {"rank":20,"score":0,"speed":null}],"update_minutes_ago":2}),
-                (556, 268),
+                json!({"title":"实时榜线","ranks_data":[{"rank":10,"score":120000,"speed":0,"intensity":"竞争激烈↑↑"},
+                {"rank":20,"score":0,"speed":null,"intensity":null}],"update_minutes_ago":2}),
+                (636, 268),
             ),
             (
                 Sk::WlRankTable,

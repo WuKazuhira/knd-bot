@@ -2,6 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use crate::core::{AssetSourcePolicy, DrawError, RenderRequestContext, Result};
 use crate::gfx::{GfxCache, paste_self_alpha, paste_with_l_mask, resize_lanczos};
+use crate::renderers::common::string;
 use image::{Rgba, RgbaImage};
 
 pub type ImageSize = (u32, u32);
@@ -152,4 +153,42 @@ pub async fn get_pjsk_music_jacket_cached(
         }
     }
     missing.map_or(Ok(None), Err)
+}
+
+pub async fn get_pjsk_event_banner(
+    ctx: &RenderRequestContext,
+    server: i32,
+    id: i64,
+) -> (Option<RgbaImage>, String) {
+    if id <= 0 {
+        return (None, String::new());
+    }
+    let Ok(events) = ctx
+        .app
+        .master_data
+        .master_data_by_id("events.json", server, "id")
+    else {
+        return (None, String::new());
+    };
+    let Some(event) = events.get(&id.to_string()) else {
+        return (None, String::new());
+    };
+    let asset = string(&event["assetbundleName"]);
+    let name = string(&event["name"]).to_owned();
+    if !asset.is_empty() {
+        let story = format!("ondemand/event_story/{asset}/screen_image");
+        let screen = format!("ondemand/event/{asset}/screen");
+        for (category, file) in [
+            (&story, "banner_event_story.png"),
+            (&screen, "banner.png"),
+            (&story, "story_title.png"),
+        ] {
+            if let Ok(Some(banner)) =
+                get_pjsk_asset_resized(ctx, category, file, server, None).await
+            {
+                return (Some(banner), name);
+            }
+        }
+    }
+    (None, name)
 }

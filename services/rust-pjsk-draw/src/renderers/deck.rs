@@ -5,7 +5,7 @@ use crate::components::{
     normalize_master_list,
     profile_header::{PjskHeaderData, draw_pjsk_profile_header},
     ui::{
-        draw_round_panel, get_pjsk_asset_resized, get_pjsk_music_jacket_cached, paste_round_image,
+        draw_round_panel, get_pjsk_event_banner, get_pjsk_music_jacket_cached, paste_round_image,
     },
 };
 use crate::core::{RenderOutput, RenderRequestContext, Renderer, Result};
@@ -263,7 +263,7 @@ impl Renderer for Deck {
             (cover, title)
         };
         let (banner, event_name) = if matches!(string(&payload["recommend_type"]), "event" | "wl") {
-            event_banner(ctx, server, event_id).await
+            get_pjsk_event_banner(ctx, server, event_id).await
         } else {
             (None, String::new())
         };
@@ -569,44 +569,6 @@ impl Renderer for Deck {
         })
         .await
     }
-}
-
-async fn event_banner(
-    ctx: &RenderRequestContext,
-    server: i32,
-    id: i64,
-) -> (Option<RgbaImage>, String) {
-    if id == 0 {
-        return (None, String::new());
-    }
-    let Ok(events) = ctx
-        .app
-        .master_data
-        .master_data_by_id("events.json", server, "id")
-    else {
-        return (None, String::new());
-    };
-    let Some(event) = events.get(&id.to_string()) else {
-        return (None, String::new());
-    };
-    let asset = string(&event["assetbundleName"]);
-    let name = string(&event["name"]).to_owned();
-    if !asset.is_empty() {
-        let story = format!("ondemand/event_story/{asset}/screen_image");
-        let screen = format!("ondemand/event/{asset}/screen");
-        for (category, file) in [
-            (&story, "banner_event_story.png"),
-            (&screen, "banner.png"),
-            (&story, "story_title.png"),
-        ] {
-            if let Ok(Some(banner)) =
-                get_pjsk_asset_resized(ctx, category, file, server, None).await
-            {
-                return (Some(banner), name);
-            }
-        }
-    }
-    (None, name)
 }
 
 fn event_filters(
