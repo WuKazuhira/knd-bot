@@ -189,7 +189,7 @@ services:
     container_name: ${KND_PREFIX:-kndbot}-go-pjsk-bot
     user: "${KND_UID:-0}:${KND_GID:-0}"
     restart: unless-stopped
-    mem_limit: ${GO_PJSK_BOT_MEM_LIMIT:-768m}
+    mem_limit: ${GO_PJSK_BOT_MEM_LIMIT:-1024m}
     # 反向 WS 端口，供宿主机 OneBotFilter 连接
     ports:
       - "127.0.0.1:3001:3001"
@@ -203,7 +203,7 @@ services:
     environment:
       HOME: /tmp
       TZ: ${TZ:-Asia/Shanghai}
-      GOMEMLIMIT: ${GO_PJSK_BOT_GOMEMLIMIT:-400MiB}
+      GOMEMLIMIT: ${GO_PJSK_BOT_GOMEMLIMIT:-512MiB}
       GOGC: ${GO_PJSK_BOT_GOGC:-50}
       PJSKBOT_ONEBOT_MODE: ${PJSKBOT_ONEBOT_MODE:-reverse}
       # PJSKBOT_STANDALONE 仅作旧开关兼容，留空由 KNDBOT_PJSK_RUNTIME 推导

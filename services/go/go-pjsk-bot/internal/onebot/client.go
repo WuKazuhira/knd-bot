@@ -465,7 +465,7 @@ func (c *Client) SendGroupForwardMessageContext(ctx context.Context, groupID int
 	if err != nil {
 		return err
 	}
-	return c.SendContext(ctx, SendGroupForwardAction(groupID, prepared))
+	return c.callForwardAction(ctx, SendGroupForwardAction(groupID, prepared))
 }
 
 func (c *Client) SendPrivateForwardMessage(userID int64, nodes []ForwardNode) error {
@@ -480,7 +480,20 @@ func (c *Client) SendPrivateForwardMessageContext(ctx context.Context, userID in
 	if err != nil {
 		return err
 	}
-	return c.SendContext(ctx, SendPrivateForwardAction(userID, prepared))
+	return c.callForwardAction(ctx, SendPrivateForwardAction(userID, prepared))
+}
+
+func (c *Client) callForwardAction(ctx context.Context, action *ActionRequest) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+	_, err := c.Call(ctx, action.Action, action.Params)
+	return err
 }
 
 func (c *Client) prepareForwardNodes(ctx context.Context, nodes []ForwardNode) ([]ForwardNode, error) {

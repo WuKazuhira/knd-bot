@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,6 +70,7 @@ type NewCardSubscriptionSource struct {
 	logf              func(string, ...any)
 	costumes          *CostumeSubscriptionSource
 
+	loadMu            sync.Mutex
 	snapshotMu        sync.Mutex
 	lastCardStamp     snapshotFileStamp
 	cachedStamp       snapshotFileStamp
@@ -353,26 +355,30 @@ func (s *NewCardSubscriptionSource) snapshotStat() snapshotFileStamp {
 	return snapshotFileStamp{exists: true, mtime: info.ModTime().UnixNano(), size: info.Size()}
 }
 
-// 仅在启动或同一同步周期内短时复用 67MB 快照解码结果，过期后立刻释放引用以便 GC 回收
+// 仅在启动或同一同步周期内短时复用 70MB 快照解码结果；通过 loadMu 串行化未命中时的解码，避免多订阅并发启动同时解码触发 OOM。
 func (s *NewCardSubscriptionSource) loadLocalSnapshot() (decodedNewCardSnapshot, error) {
 	stamp := s.snapshotStat()
-	s.snapshotMu.Lock()
-	if s.cachedHasSnapshot && stamp.exists && stamp == s.cachedStamp && time.Now().Before(s.cachedUntil) {
-		snap := s.cachedSnapshot
-		s.snapshotMu.Unlock()
+	if snap, ok := s.cachedSnapshotIfValid(stamp); ok {
 		return snap, nil
 	}
-	s.snapshotMu.Unlock()
 
-	data, err := os.ReadFile(s.localSnapshotPath)
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+	stamp = s.snapshotStat()
+	if snap, ok := s.cachedSnapshotIfValid(stamp); ok {
+		return snap, nil
+	}
+
+	f, err := os.Open(s.localSnapshotPath)
 	if err != nil {
 		return decodedNewCardSnapshot{}, err
 	}
 	var raw localNewCardSnapshot
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return decodedNewCardSnapshot{}, fmt.Errorf("decode local new card snapshot: %w", err)
+	decErr := json.NewDecoder(f).Decode(&raw)
+	_ = f.Close()
+	if decErr != nil {
+		return decodedNewCardSnapshot{}, fmt.Errorf("decode local new card snapshot: %w", decErr)
 	}
-	data = nil
 	revision, err := normalizeSnapshotRevision(raw.Revision)
 	if err != nil {
 		return decodedNewCardSnapshot{}, err
@@ -419,6 +425,7 @@ func (s *NewCardSubscriptionSource) loadLocalSnapshot() (decodedNewCardSnapshot,
 			*field.source = nil
 		}
 	}
+	runtime.GC()
 
 	if stamp.exists {
 		s.snapshotMu.Lock()
@@ -439,6 +446,15 @@ func (s *NewCardSubscriptionSource) loadLocalSnapshot() (decodedNewCardSnapshot,
 		})
 	}
 	return snapshot, nil
+}
+
+func (s *NewCardSubscriptionSource) cachedSnapshotIfValid(stamp snapshotFileStamp) (decodedNewCardSnapshot, bool) {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	if s.cachedHasSnapshot && stamp.exists && stamp == s.cachedStamp && time.Now().Before(s.cachedUntil) {
+		return s.cachedSnapshot, true
+	}
+	return decodedNewCardSnapshot{}, false
 }
 
 func normalizeSnapshotRevision(raw json.RawMessage) (string, error) {

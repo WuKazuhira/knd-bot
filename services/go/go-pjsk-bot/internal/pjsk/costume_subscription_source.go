@@ -332,7 +332,7 @@ func (s *CostumeSubscriptionSource) FetchCostumes(ctx context.Context) ([]subscr
 				continue
 			}
 			out := idx.outfits[key]
-			if strings.Contains(out.Key, "default") {
+			if strings.Contains(out.Key, "default") || out.CardID == cardID {
 				continue
 			}
 			out.CardID, out.Preferred = cardID, intField(cards[cardID], "characterId")

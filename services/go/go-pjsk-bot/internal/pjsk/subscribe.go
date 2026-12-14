@@ -44,7 +44,14 @@ func NewSubscribeModule(md *masterdata.Loader, d *draw.Client, subs *notifysub.S
 func (m *SubscribeModule) Register(r *router.Router) {
 	r.Register("虚拟live", []string{"vlive", "pjsklive列表"}, m.handleVlive)
 	r.Register("新卡速报", []string{"新卡速递", "pjsk新卡速报", "pjsk新卡速递", "新卡情报", "pjsk新卡情报", "新卡", "pjsk新卡", "leak", "pjskleak"}, m.handleNewCard)
-	r.Register("新服装速报", []string{"pjsk新服装速报", "新服装", "pjsk新服装"}, m.handleCostume)
+	r.Register("新服装速报", []string{
+		"新服装速递", "pjsk新服装速报", "pjsk新服装速递",
+		"新服装情报", "pjsk新服装情报", "新服装", "pjsk新服装",
+		"新衣服速报", "新衣服速递", "pjsk新衣服速报", "pjsk新衣服速递",
+		"新衣服情报", "pjsk新衣服情报", "新衣服", "pjsk新衣服",
+		"服装速报", "服装速递", "服装情报",
+		"pjsk服装速报", "pjsk服装速递", "pjsk服装情报",
+	}, m.handleCostume)
 	r.Register("查服装", []string{"pjsk查服装"}, m.handleCardCostume)
 	if m.subs == nil {
 		return

@@ -82,6 +82,12 @@ func (w *NotifyWorker) deliverNews(ctx context.Context, subscriptionKind, delive
 				continue
 			}
 			w.markSeen(memoryKey)
+			// 合并转发内含较大 3D 渲染原图，连续推送时错峰 1.5s 避免并发上传在 LLBot 拥堵超时
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(1500 * time.Millisecond):
+			}
 		}
 		if complete {
 			if err = ack(ctx, item.ID); err != nil {
