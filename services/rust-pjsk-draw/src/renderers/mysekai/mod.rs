@@ -324,6 +324,20 @@ mod tests {
             data::summarize_resources(&info, true)[&5]["mysekai_material_12"],
             1
         );
+        let mut with_blueprint = info.clone();
+        with_blueprint["updatedResources"]["userMysekaiHarvestMaps"][0]
+            ["userMysekaiSiteHarvestResourceDrops"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "resourceType": "mysekai_blueprint",
+                "resourceId": 232,
+                "quantity": 1,
+                "mysekaiSiteHarvestResourceDropStatus": "before_drop"
+            }));
+        assert!(!data::summarize_resources(&with_blueprint, true)[&5].contains_key("mysekai_blueprint_232"));
+        assert!(!data::drops(&with_blueprint["updatedResources"]["userMysekaiHarvestMaps"][0], true)
+            .any(|drop| drop["resourceType"] == "mysekai_blueprint"));
         info["upload_time"] = json!(1_760_000_000_000_i64);
         info["updatedResources"]["userMysekaiHarvestMaps"][0]["userMysekaiSiteHarvestResourceDrops"]
             [0]["resourceType"] = json!("mysekai_music_record");

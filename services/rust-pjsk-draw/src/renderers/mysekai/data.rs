@@ -117,7 +117,8 @@ pub(super) fn drops(site: &Value, show_harvested: bool) -> impl Iterator<Item = 
     rows(&site["userMysekaiSiteHarvestResourceDrops"])
         .iter()
         .filter(move |drop| {
-            show_harvested || drop["mysekaiSiteHarvestResourceDropStatus"] == "before_drop"
+            drop["resourceType"] != "mysekai_blueprint"
+                && (show_harvested || drop["mysekaiSiteHarvestResourceDropStatus"] == "before_drop")
         })
 }
 
