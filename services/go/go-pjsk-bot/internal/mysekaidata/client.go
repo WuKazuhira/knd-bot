@@ -3,6 +3,7 @@ package mysekaidata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,6 +109,10 @@ func (f *Fetcher) GetSuiteData(ctx context.Context, uid string, serverType int) 
 	url := base + "?mode=latest&key=" + strings.Join(suiteAPIKeys, ",")
 	raw, err := f.api.Get(ctx, url)
 	if err != nil {
+		var apiErr *gameapi.APIError
+		if errors.As(err, &apiErr) {
+			return nil, apiErr.Message
+		}
 		return nil, fmt.Sprintf("Suite 数据获取失败：%v", err)
 	}
 	var data map[string]any

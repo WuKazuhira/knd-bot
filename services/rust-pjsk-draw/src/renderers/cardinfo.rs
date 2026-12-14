@@ -505,6 +505,7 @@ fn event_section(
     let kind = match string(&event["eventType"]) {
         "marathon" => "马拉松(累积点数)",
         "cheerful_carnival" => "欢乐嘉年华(5v5)",
+        "world_bloom" => "World Link",
         _ => "",
     };
     let name = stack(
@@ -554,6 +555,7 @@ fn event_section(
                 "street" => [238, 17, 102],
                 "theme_park" => [255, 153, 0],
                 "school_refusal" => [136, 68, 153],
+                "piapro" => [51, 204, 187],
                 _ => [0; 3],
             };
             Some(circle_avatar(&portrait, 65, rgba(color, 255)))

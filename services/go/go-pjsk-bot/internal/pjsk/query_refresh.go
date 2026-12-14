@@ -24,6 +24,9 @@ var queryRefreshFiles = map[QueryRefreshKind][]string{
 	QueryRefreshCards: {
 		"cards.json",
 		"eventCards.json",
+		"events.json",
+		"eventDeckBonuses.json",
+		"gachas.json",
 		"cardCostume3ds.json",
 		"costume3ds.json",
 		"skills.json",

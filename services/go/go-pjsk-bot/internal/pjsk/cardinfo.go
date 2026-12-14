@@ -5,7 +5,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/kazuhira/go-pjsk-bot/internal/draw"
 	"github.com/kazuhira/go-pjsk-bot/internal/masterdata"
@@ -86,7 +85,7 @@ func (m *CardInfoModule) buildPayload(card map[string]any, server int) map[strin
 
 	releaseAt := ""
 	if ts := intField(card, "releaseAt"); ts > 0 {
-		releaseAt = time.Unix(int64(ts)/1000, 0).Format("2006/01/02 15:04:05")
+		releaseAt = fmtEventTime(int64(ts))
 	}
 
 	charaName := ""
@@ -133,9 +132,15 @@ func (m *CardInfoModule) buildPayload(card map[string]any, server int) map[strin
 	}
 
 	isLimited := cachedCardIndex(m.md, server).IsLimited(cardID)
+	eventPayload := m.buildCardEventPayload(cardID, int64(intField(card, "releaseAt")), server)
+	gachaPayload := m.buildCardGachaPayload(cardID, int64(intField(card, "releaseAt")), server)
 
 	return map[string]any{
-		"config":         map[string]any{"event": false, "music": false, "gacha": false},
+		"config": map[string]any{
+			"event": len(eventPayload) > 0,
+			"music": false,
+			"gacha": len(gachaPayload) > 0,
+		},
 		"pjsk_type":      server,
 		"id":             cardID,
 		"characterId":    characterID,
@@ -153,10 +158,267 @@ func (m *CardInfoModule) buildPayload(card map[string]any, server int) map[strin
 		"cardSkillName":  cardSkillName,
 		"cardSkillDes":   cardSkillDes,
 		"assets":         map[string]any{"card": strField(card, "assetbundleName"), "costume": map[string]any{}},
-		"event":          map[string]any{},
+		"event":          eventPayload,
 		"music":          map[string]any{},
-		"gacha":          map[string]any{},
+		"gacha":          gachaPayload,
 	}
+}
+
+type cardGachaEntry struct {
+	ID          int
+	Name        string
+	StartAt     int64
+	EndAt       int64
+	RateGroupID int
+}
+
+type cardGachaIndex struct {
+	pickups     map[int][]cardGachaEntry
+	firstDetail map[int]cardGachaEntry
+}
+
+func (m *CardInfoModule) buildCardGachaPayload(cardID int, releaseTS int64, server int) map[string]any {
+	val, err := m.md.Derived("card_gacha_index", server, []string{"gachas.json"}, func() (any, error) {
+		gachas, err := m.md.Load("gachas.json", server)
+		if err != nil {
+			return nil, err
+		}
+		idx := &cardGachaIndex{
+			pickups:     make(map[int][]cardGachaEntry),
+			firstDetail: make(map[int]cardGachaEntry),
+		}
+		for _, g := range gachas {
+			entry := cardGachaEntry{
+				ID:          intField(g, "id"),
+				Name:        strField(g, "name"),
+				StartAt:     int64(intField(g, "startAt")),
+				EndAt:       int64(intField(g, "endAt")),
+				RateGroupID: intField(g, "gachaCardRarityRateGroupId"),
+			}
+			for _, p := range sliceOfMap(g["gachaPickups"]) {
+				cid := intField(p, "cardId")
+				if cid == 0 {
+					continue
+				}
+				idx.pickups[cid] = append(idx.pickups[cid], entry)
+			}
+			for _, d := range sliceOfMap(g["gachaDetails"]) {
+				cid := intField(d, "cardId")
+				if cid == 0 {
+					continue
+				}
+				cur, exists := idx.firstDetail[cid]
+				if !exists || entry.StartAt < cur.StartAt || (entry.StartAt == cur.StartAt && entry.ID < cur.ID) {
+					idx.firstDetail[cid] = entry
+				}
+			}
+		}
+		return idx, nil
+	})
+	if err != nil || val == nil {
+		return map[string]any{}
+	}
+	idx, ok := val.(*cardGachaIndex)
+	if !ok {
+		return map[string]any{}
+	}
+
+	var chosen cardGachaEntry
+	hasChosen := false
+	if pickups := idx.pickups[cardID]; len(pickups) > 0 {
+		for _, g := range pickups {
+			// 优先匹配与卡牌实装时间一致的首发ピックアップ卡池
+			if g.StartAt == releaseTS {
+				if !hasChosen || g.ID < chosen.ID {
+					chosen = g
+					hasChosen = true
+				}
+				continue
+			}
+			if !hasChosen || (chosen.StartAt != releaseTS && (g.StartAt < chosen.StartAt || (g.StartAt == chosen.StartAt && g.ID < chosen.ID))) {
+				chosen = g
+				hasChosen = true
+			}
+		}
+	} else if detail, exists := idx.firstDetail[cardID]; exists {
+		chosen = detail
+		hasChosen = true
+	}
+	if !hasChosen || chosen.ID == 0 {
+		return map[string]any{}
+	}
+	return map[string]any{
+		"id":                         chosen.ID,
+		"name":                       chosen.Name,
+		"startAt":                    fmtEventTime(chosen.StartAt),
+		"endAt":                      fmtEventTime(chosen.EndAt),
+		"gachaCardRarityRateGroupId": chosen.RateGroupID,
+	}
+}
+
+var cardInfoCharaIconNames = map[int]string{
+	1: "ick", 2: "saki", 3: "hnm", 4: "shiho",
+	5: "mnr", 6: "hrk", 7: "airi", 8: "szk",
+	9: "khn", 10: "an", 11: "akt", 12: "toya",
+	13: "tks", 14: "emu", 15: "nene", 16: "rui",
+	17: "knd", 18: "mfy", 19: "ena", 20: "mzk",
+	21: "miku", 22: "rin", 23: "len", 24: "luka",
+	25: "meiko", 26: "kaito",
+}
+
+func (m *CardInfoModule) buildCardEventPayload(cardID int, releaseTS int64, server int) map[string]any {
+	eventCards, err := m.md.Load("eventCards.json", server)
+	if err != nil {
+		return map[string]any{}
+	}
+	events, err := m.md.Load("events.json", server)
+	if err != nil {
+		return map[string]any{}
+	}
+	eventByID := make(map[int]map[string]any, len(events))
+	for _, e := range events {
+		eventByID[intField(e, "id")] = e
+	}
+
+	var matchedEvent map[string]any
+	matchedID := 0
+	for _, ec := range eventCards {
+		if intField(ec, "cardId") != cardID {
+			continue
+		}
+		evID := intField(ec, "eventId")
+		ev := eventByID[evID]
+		if ev == nil {
+			continue
+		}
+		if matchedEvent == nil || evID < matchedID {
+			matchedEvent = ev
+			matchedID = evID
+		}
+		if releaseTS > 0 && int64(intField(ev, "startAt")) == releaseTS {
+			break
+		}
+	}
+	if matchedEvent == nil {
+		return map[string]any{}
+	}
+
+	bonusAttr := ""
+	bonusChara := buildCardEventBonusCharacters(m.md, server, matchedID, strField(matchedEvent, "unit"), &bonusAttr)
+	aggregateMS := int64(intField(matchedEvent, "aggregateAt"))
+	return map[string]any{
+		"id":              matchedID,
+		"eventType":       strField(matchedEvent, "eventType"),
+		"name":            strField(matchedEvent, "name"),
+		"assetbundleName": strField(matchedEvent, "assetbundleName"),
+		"startAt":         fmtEventTime(int64(intField(matchedEvent, "startAt"))),
+		"aggregateAt":     fmtEventTime(aggregateMS + 1000),
+		"bonuseattr":      bonusAttr,
+		"bonusechara":     bonusChara,
+	}
+}
+
+func buildCardEventBonusCharacters(md *masterdata.Loader, server, eventID int, eventUnit string, bonusAttr *string) []map[string]any {
+	bonuses, err := md.Load("eventDeckBonuses.json", server)
+	if err != nil {
+		return nil
+	}
+	gcuRows, err := md.Load("gameCharacterUnits.json", server)
+	if err != nil {
+		return nil
+	}
+	gcuMap := make(map[int]map[string]any, len(gcuRows))
+	for _, row := range gcuRows {
+		gcuMap[intField(row, "id")] = row
+	}
+
+	type bonusEntry struct {
+		charID int
+		unit   string
+	}
+	var entries []bonusEntry
+	seen := make(map[bonusEntry]bool)
+	var fallbackEntries []bonusEntry
+	fallbackSeen := make(map[bonusEntry]bool)
+
+	for _, b := range bonuses {
+		if intField(b, "eventId") != eventID {
+			continue
+		}
+		if a := strField(b, "cardAttr"); a != "" && *bonusAttr == "" {
+			*bonusAttr = a
+		}
+		gcuid := intField(b, "gameCharacterUnitId")
+		if gcuid == 0 {
+			continue
+		}
+		gcu := gcuMap[gcuid]
+		if gcu == nil {
+			continue
+		}
+		item := bonusEntry{
+			charID: intField(gcu, "gameCharacterId"),
+			unit:   strField(gcu, "unit"),
+		}
+		if floatField(b, "bonusRate") == 50 {
+			if !seen[item] {
+				seen[item] = true
+				entries = append(entries, item)
+			}
+		} else if eventUnit != "" && eventUnit != "none" && item.unit == eventUnit {
+			if !fallbackSeen[item] {
+				fallbackSeen[item] = true
+				fallbackEntries = append(fallbackEntries, item)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		entries = fallbackEntries
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	// 将 6 名同团虚拟歌手合并为对应的团队 Miku 图标，避免活动页脚头像行溢出
+	mergedVSUnit := ""
+	if eventID >= 37 {
+		vsCounts := map[string]int{}
+		for _, e := range entries {
+			if e.charID > 20 && e.unit != "" && e.unit != "piapro" {
+				vsCounts[e.unit]++
+			}
+		}
+		for u, cnt := range vsCounts {
+			if cnt >= 6 {
+				mergedVSUnit = u
+				break
+			}
+		}
+	}
+
+	out := make([]map[string]any, 0, 6)
+	addedMergedVS := false
+	for _, e := range entries {
+		if mergedVSUnit != "" && e.charID > 20 && e.unit == mergedVSUnit {
+			if !addedMergedVS {
+				addedMergedVS = true
+				out = append(out, map[string]any{
+					"asset": "chara_icon/miku_" + mergedVSUnit + ".png",
+					"unit":  mergedVSUnit,
+				})
+			}
+			continue
+		}
+		icon := cardInfoCharaIconNames[e.charID]
+		if icon == "" {
+			continue
+		}
+		out = append(out, map[string]any{
+			"asset": "chara_icon/" + icon + ".png",
+			"unit":  e.unit,
+		})
+	}
+	return out
 }
 
 func parseCardParameters(raw any) map[string]any {

@@ -66,7 +66,7 @@ func (c *Client) Request(ctx context.Context, method, url string, body io.Reader
 		return nil, &APIError{Message: "读取游戏API响应失败，请稍后再试"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, mapBusinessError(resp.StatusCode, data)
+		return nil, mapBusinessError(resp.StatusCode, url, data)
 	}
 	return data, nil
 }
@@ -106,12 +106,16 @@ func (c *Client) PostJSON(ctx context.Context, url string, payload any) ([]byte,
 		return nil, &APIError{Message: "读取游戏API响应失败，请稍后再试"}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, mapBusinessError(resp.StatusCode, data)
+		return nil, mapBusinessError(resp.StatusCode, url, data)
 	}
 	return data, nil
 }
 
-func mapBusinessError(status int, body []byte) error {
+func isSuiteEndpoint(url string) bool {
+	return strings.Contains(url, "/suite/")
+}
+
+func mapBusinessError(status int, url string, body []byte) error {
 	var detail struct {
 		Message string `json:"message"`
 		Status  string `json:"status"`
@@ -120,6 +124,8 @@ func mapBusinessError(status int, body []byte) error {
 	switch {
 	case status == 404 && detail.Message == "account binding not found":
 		return &APIError{Message: "未在工具箱绑定QQ和游戏账号"}
+	case status == 404 && isSuiteEndpoint(url):
+		return &APIError{Message: "接口请求失败: HTTP 404（你可能没有在haruki上传suite，参考https://knd.kazuhira.date/haruki_register/kazuhira.html）"}
 	case status == 403 && detail.Message == "you are not allowed to access this player data.":
 		return &APIError{Message: "未在 Haruki 工具箱中游戏账号设置里勾选\"允许公开 API 访问\""}
 	case detail.Status == "maintenance_in":
