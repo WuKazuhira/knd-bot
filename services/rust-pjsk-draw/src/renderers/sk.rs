@@ -1714,6 +1714,10 @@ impl<'a> Plot<'a> {
     }
 
     pub fn series(&mut self, points: &[Point], color: Color) {
+        self.series_styled(points, color, 3.0);
+    }
+
+    pub fn series_styled(&mut self, points: &[Point], color: Color, width: f32) {
         let [first, rest @ ..] = points else { return };
         let mut path = tiny_skia::PathBuilder::new();
         path.move_to(first.0 as f32 + 0.5, first.1 as f32 + 0.5);
@@ -1728,7 +1732,7 @@ impl<'a> Plot<'a> {
             let mut paint = tiny_skia::Paint::default();
             paint.set_color_rgba8(color[0], color[1], color[2], 255);
             let stroke = tiny_skia::Stroke {
-                width: 3.0,
+                width,
                 line_join: tiny_skia::LineJoin::Round,
                 ..Default::default()
             };
@@ -1866,22 +1870,154 @@ struct Prediction<'a> {
     final_score: i64,
 }
 
+const SPEED_COLORS_MUTED: Color = [116, 108, 122];
+
+fn muted_speed_color(rank_idx: usize) -> Color {
+    if rank_idx == 0 {
+        return SPEED_COLORS_MUTED;
+    }
+    let base = CURVE_COLORS[rank_idx % 8];
+    let blend = |a: u8, b: u8| ((u16::from(a) + u16::from(b) * 3) / 4) as u8;
+    [
+        blend(base[0], SPEED_COLORS_MUTED[0]),
+        blend(base[1], SPEED_COLORS_MUTED[1]),
+        blend(base[2], SPEED_COLORS_MUTED[2]),
+    ]
+}
+
+fn parse_ts_scores(points: &[Value], from: i64, end: i64) -> Vec<Sample> {
+    let mut samples: Vec<_> = points
+        .iter()
+        .map(|v| (number(&v["ts"]), number(&v["score"])))
+        .filter(|(ts, _)| (from..=end).contains(ts))
+        .collect();
+    samples.sort_unstable();
+    samples.dedup();
+    samples
+}
+
+fn interp_score_at(samples: &[Sample], ts: i64) -> f64 {
+    let idx = samples.partition_point(|&(t, _)| t <= ts);
+    if idx == 0 {
+        return samples[0].1 as f64;
+    }
+    if idx >= samples.len() {
+        return samples[samples.len() - 1].1 as f64;
+    }
+    let (t0, s0) = samples[idx - 1];
+    let (t1, s1) = samples[idx];
+    if t1 <= t0 {
+        return s0 as f64;
+    }
+    let w = (ts - t0) as f64 / (t1 - t0) as f64;
+    s0 as f64 * (1.0 - w) + s1 as f64 * w
+}
+
+fn speed_curve_samples(samples: &[Sample], start: i64, now: i64) -> Vec<(i64, f64)> {
+    let filtered: Vec<Sample> = samples
+        .iter()
+        .copied()
+        .filter(|&(ts, _)| (start..=now).contains(&ts))
+        .collect();
+    if filtered.len() < 2 {
+        return vec![];
+    }
+    let t_min = filtered[0].0;
+    let t_max = filtered[filtered.len() - 1].0;
+    let span = t_max - t_min;
+    if span <= 0 {
+        return vec![];
+    }
+    let step = (span / 120).clamp(60, 1800);
+    let half_win = (span / 4).clamp(60, 3600);
+    let mut out = Vec::new();
+    let t_start = if span > 7200 {
+        (t_min + 1800).min(t_max - 1)
+    } else {
+        t_min
+    };
+    let mut t = t_start;
+    while t < t_max {
+        let ta = (t - half_win).max(t_min);
+        let tb = (t + half_win).min(t_max);
+        if tb > ta {
+            let speed = ((interp_score_at(&filtered, tb) - interp_score_at(&filtered, ta)).max(0.0)
+                * 3600.0)
+                / (tb - ta) as f64
+                / 10000.0;
+            out.push((t, speed));
+        }
+        t += step;
+    }
+    let ta = (t_max - half_win).max(t_min);
+    if t_max > ta {
+        let speed = ((interp_score_at(&filtered, t_max) - interp_score_at(&filtered, ta)).max(0.0)
+            * 3600.0)
+            / (t_max - ta) as f64
+            / 10000.0;
+        out.push((t_max, speed));
+    }
+    out
+}
+
+fn nice_speed_ceiling(max_speed: f64) -> f64 {
+    let target = (max_speed * 1.15).max(1.0);
+    let step = if target <= 5.0 {
+        1.0
+    } else if target <= 25.0 {
+        5.0
+    } else if target <= 100.0 {
+        10.0
+    } else if target <= 250.0 {
+        25.0
+    } else {
+        50.0
+    };
+    (target / step).ceil() * step
+}
+
+fn draw_dashed_series(
+    plot: &mut Plot,
+    samples: &[Sample],
+    ratio: impl Fn(i64) -> f64,
+    source: &str,
+    idx: usize,
+    color: Color,
+) -> Option<(Point, i64)> {
+    let points = plot.points(samples, ratio);
+    let (&(x, y), &(_, score)) = points.last().zip(samples.last())?;
+    if points.len() == 1 {
+        plot.c.rect((x - 3, y - 3, x + 3, y + 3), 0, color, None);
+    }
+    for pair in points.windows(2) {
+        dashed(
+            &mut plot.c,
+            pair[0],
+            pair[1],
+            color,
+            dash_style(source, (3 + idx as i32, 9)),
+            3.0,
+        );
+    }
+    Some(((x, y), score))
+}
+
 fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
     let history: BTreeMap<i64, Vec<Sample>> = int_map(&p["history"])
         .into_iter()
         .map(|(rank, points)| {
-            (
-                rank,
-                rows(points)
-                    .iter()
-                    .filter_map(|point| {
-                        let [ts, score] = rows(point) else {
-                            return None;
-                        };
-                        Some((number(ts), number(score)))
-                    })
-                    .collect(),
-            )
+            let mut pts: Vec<Sample> = rows(points)
+                .iter()
+                .filter_map(|point| {
+                    let [ts, score] = rows(point) else {
+                        return None;
+                    };
+                    Some((number(ts), number(score)))
+                })
+                .collect();
+            pts.sort_unstable();
+            pts.dedup();
+            (rank, pts)
         })
         .collect();
     let ranks: Vec<_> = rows(&p["ranks"]).iter().map(number).collect();
@@ -1902,27 +2038,21 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
         .unwrap_or(start)
         .clamp(start, end);
     let remain = fallback(&p["remain_text"], "未知");
-    let mut series = HashMap::new();
+    let mut history_series = HashMap::new();
+    let mut future_series = HashMap::new();
     let mut latest: HashMap<i64, Vec<Prediction>> = HashMap::new();
     for fc in forecasts {
         let source = string(&fc["source"]);
-        let from = if source == "local" { now } else { start };
         let time = number(&fc["forecast_ts"]);
         for &rank in &ranks {
             let rd = rank_data(fc, rank);
-            let mut points = rows(&rd["future_rankings"]);
-            if points.is_empty() {
-                points = rows(&rd["history_final_score"]);
+            let hist_pts = parse_ts_scores(rows(&rd["history_final_score"]), start, end);
+            if !hist_pts.is_empty() {
+                history_series.insert((rank, source), hist_pts);
             }
-            if !points.is_empty() {
-                let mut samples: Vec<_> = points
-                    .iter()
-                    .map(|v| (number(&v["ts"]), number(&v["score"])))
-                    .filter(|(ts, _)| (from..=end).contains(ts))
-                    .collect();
-                samples.sort_unstable();
-                samples.dedup();
-                series.insert((rank, source), samples);
+            let fut_pts = parse_ts_scores(rows(&rd["future_rankings"]), now, end);
+            if !fut_pts.is_empty() {
+                future_series.insert((rank, source), fut_pts);
             }
             let final_score = number(&rd["final_score"]);
             if final_score != 0 {
@@ -1936,7 +2066,8 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
     }
     let scores = history
         .values()
-        .chain(series.values())
+        .chain(history_series.values())
+        .chain(future_series.values())
         .flatten()
         .map(|&(_, score)| score)
         .chain(latest.values().flatten().map(|pred| pred.final_score));
@@ -1944,6 +2075,22 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
     let hi = scores.max().unwrap_or(10000) as f64 * 1.05;
     let hi = if hi > lo { hi } else { lo + 10000.0 };
     let ratio = |score: i64| (hi - score as f64) / (hi - lo);
+
+    let speed_curves: HashMap<i64, Vec<(i64, f64)>> = ranks
+        .iter()
+        .filter_map(|&rank| {
+            let pts = history.get(&rank)?;
+            let curve = speed_curve_samples(pts, start, now);
+            (!curve.is_empty()).then_some((rank, curve))
+        })
+        .collect();
+    let max_speed = speed_curves
+        .values()
+        .flatten()
+        .map(|&(_, s)| s)
+        .fold(0.0f64, f64::max);
+    let speed_hi = nice_speed_ceiling(max_speed);
+
     plot.c.title(
         &event_title(p, "event_id", "ycx曲线"),
         &format!("剩余 {remain}"),
@@ -1955,6 +2102,39 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
     plot.frame(now, remain, "活动分数", |i| {
         format!("{:.0}万", (hi - (hi - lo) * f64::from(i) / 5.0) / 10000.0)
     });
+
+    if !speed_curves.is_empty() {
+        for i in [0, 2, 4, 5] {
+            let val = speed_hi * f64::from(5 - i) / 5.0;
+            let y = Plot::TOP + (plot.bottom - Plot::TOP) * i / 5;
+            let label = if speed_hi >= 5.0 || val == 0.0 {
+                format!("{val:.0}万/h")
+            } else {
+                format!("{val:.1}万/h")
+            };
+            let tw = width(plot.c.gfx, &label, SMALL);
+            plot.labels
+                .push((plot.right - tw - 10, y - 9, plot.right - 2, y + 9));
+            plot.c
+                .text((plot.right - 6, y), &label, SMALL, SPEED_COLORS_MUTED, Rm);
+        }
+        for (i, &rank) in ranks.iter().enumerate() {
+            let Some(speeds) = speed_curves.get(&rank) else {
+                continue;
+            };
+            let pts: Vec<Point> = speeds
+                .iter()
+                .map(|&(ts, sp)| {
+                    (
+                        plot.x(ts),
+                        plot.y(1.0 - (sp / speed_hi).clamp(0.0, 1.0)),
+                    )
+                })
+                .collect();
+            plot.series_styled(&pts, muted_speed_color(i), 1.5);
+        }
+    }
+
     for (i, &rank) in ranks.iter().enumerate() {
         let real = CURVE_COLORS[i % 8];
         let predicted = FORECAST_COLORS[i % 8];
@@ -1967,41 +2147,41 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
                     point,
                     &format!("T{rank} {:.1}万", score as f64 / 10000.0),
                     real,
-                    false,
+                    true,
                 );
             }
         }
         for (idx, fc) in forecasts.iter().enumerate() {
             let source = string(&fc["source"]);
-            let Some(samples) = series.get(&(rank, source)) else {
-                continue;
-            };
-            let points = plot.points(samples, ratio);
-            if let Some((&(x, y), &(_, score))) = points.last().zip(samples.last()) {
-                if points.len() == 1 {
-                    plot.c
-                        .rect((x - 4, y - 4, x + 4, y + 4), 0, predicted, None);
-                }
-                for pair in points.windows(2) {
-                    dashed(
-                        &mut plot.c,
-                        pair[0],
-                        pair[1],
-                        predicted,
-                        dash_style(source, (3 + idx as i32, 9)),
-                        3.0,
-                    );
-                }
+            let has_future = future_series.contains_key(&(rank, source));
+            if let Some(samples) = history_series.get(&(rank, source))
+                && let Some(((x, y), score)) =
+                    draw_dashed_series(&mut plot, samples, ratio, source, idx, predicted)
+                && !has_future
+            {
                 plot.endpoint(
                     (x, y),
                     &format!("T{rank}预 {:.1}万", score as f64 / 10000.0),
                     predicted,
-                    false,
+                    true,
+                );
+            }
+            if let Some(samples) = future_series.get(&(rank, source))
+                && let Some(((x, y), score)) =
+                    draw_dashed_series(&mut plot, samples, ratio, source, idx, predicted)
+            {
+                plot.endpoint(
+                    (x, y),
+                    &format!("T{rank}预 {:.1}万", score as f64 / 10000.0),
+                    predicted,
+                    true,
                 );
             }
         }
         for pred in latest.get(&rank).into_iter().flatten() {
-            if series.contains_key(&(rank, pred.source)) {
+            if history_series.contains_key(&(rank, pred.source))
+                || future_series.contains_key(&(rank, pred.source))
+            {
                 continue;
             }
             let (x, y) = (plot.x(pred.time), plot.y(ratio(pred.final_score)));
@@ -2012,7 +2192,7 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
                 (x, y),
                 &format!("T{rank}预 {:.1}万", pred.final_score as f64 / 10000.0),
                 predicted,
-                false,
+                true,
             );
         }
     }
@@ -2039,6 +2219,15 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
         );
         y += 24;
     }
+    c.line((x, y + 6), (x + 42, y + 6), SPEED_COLORS_MUTED, 1.5);
+    c.text(
+        (x + 52, y + 6),
+        &c.fit("同时间时速曲线 (万/h, 右刻度)", SMALL, w - 52),
+        SMALL,
+        SIDE,
+        Lm,
+    );
+    y += 22;
     y += 8;
     c.text((x, y), "预测源线型", LABEL, SIDE, La);
     y += 24;
@@ -2149,7 +2338,7 @@ fn forecast_curve(gfx: &GfxContext, p: &Value) -> RgbaImage {
             .map(|fc| source_name(string(&fc["source"]))),
     );
     plot.footer(&format!(
-        "预测源：{names}；实线为真实历史，高对比虚线为预测，本地预测仅显示当前之后"
+        "预测源：{names}；实线=真实分数，虚线=历史预测/未来轨迹，暗细线=同时间时速"
     ));
     plot.c.image
 }

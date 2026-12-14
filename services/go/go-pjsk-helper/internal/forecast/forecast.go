@@ -26,6 +26,8 @@ type Generator struct {
 	client  *http.Client
 	errMu   sync.Mutex
 	lastErr map[string]time.Time
+	saveMu  sync.Mutex
+	modelV2 modelV2Cache
 }
 
 func NewGenerator(dataDir string, settingsPath ...string) *Generator {
@@ -76,7 +78,7 @@ func (g *Generator) Generate(ctx context.Context, region string, eventID int64) 
 	if region != "jp" && region != "tw" && region != "cn" {
 		return 0, fmt.Errorf("unknown region %q", region)
 	}
-	start, end, err := g.eventRange(region, eventID)
+	start, end, eventType, err := g.eventMeta(region, eventID)
 	if err != nil {
 		return 0, err
 	}
@@ -91,10 +93,23 @@ func (g *Generator) Generate(ctx context.Context, region string, eventID int64) 
 	}
 	defer db.Close()
 
+	path := filepath.Join(g.dataDir, "ondemand", "forecast", "local", region, "forecast", strconv.FormatInt(eventID, 10)+".json")
+	g.saveMu.Lock()
+	oldFile, _, hasOld := loadExistingExternalForecast(path)
+	g.saveMu.Unlock()
+	cleanHistory := hasOld && oldFile.HistoryMode == "predicted_final"
+
+	model := g.modelV2.get(g.dataDir)
 	entries := map[string]map[string]any{}
 	now := time.Now().Unix()
 	for _, rank := range ranks {
-		points, err := queryRankingPoints(db, hasRuns, rank, now, end)
+		var points []point
+		if model != nil {
+			points, err = queryFullRankingPoints(db, hasRuns, rank, start, end)
+		}
+		if len(points) < 2 {
+			points, err = queryRankingPoints(db, hasRuns, rank, now, end)
+		}
 		if err != nil {
 			continue
 		}
@@ -106,44 +121,134 @@ func (g *Generator) Generate(ctx context.Context, region string, eventID int64) 
 		if latest.ts >= end {
 			continue
 		}
-		slope := estimateSlope(points)
-		if slope < 0 {
-			slope = 0
+
+		var final int64
+		var future []map[string]int64
+		var usedV2 bool
+		if model != nil {
+			final, future, usedV2 = model.predict(points, rank, region, eventType, start, end, latest.ts)
 		}
-		final := latest.score + int64(slope*float64(end-latest.ts))
-		if final < latest.score {
-			final = latest.score
-		}
-		future := make([]map[string]int64, 0, 80)
-		for i := 1; i <= 80; i++ {
-			ts := latest.ts + int64(float64(end-latest.ts)*float64(i)/80)
-			if ts > end {
-				ts = end
+		if !usedV2 {
+			slope := estimateSlope(points)
+			if slope < 0 {
+				slope = 0
 			}
-			score := latest.score + int64(slope*float64(ts-latest.ts))
-			future = append(future, map[string]int64{"score": score, "ts": ts})
+			final = latest.score + int64(slope*float64(end-latest.ts))
+			if final < latest.score {
+				final = latest.score
+			}
+			future = make([]map[string]int64, 0, 80)
+			for i := 1; i <= 80; i++ {
+				ts := latest.ts + int64(float64(end-latest.ts)*float64(i)/80)
+				if ts > end {
+					ts = end
+				}
+				score := latest.score + int64(slope*float64(ts-latest.ts))
+				future = append(future, map[string]int64{"score": score, "ts": ts})
+			}
 		}
-		history := make([]map[string]int64, 0, len(points)+1)
-		for _, p := range points {
-			history = append(history, map[string]int64{"score": p.score, "ts": p.ts})
+
+		var oldHist []externalForecastPoint
+		if cleanHistory {
+			if entry, ok := oldFile.RankData[strconv.Itoa(rank)]; ok {
+				oldHist = entry.HistoryFinalScore
+			}
 		}
-		history = append(history, map[string]int64{"score": final, "ts": now})
+		history := buildLocalHistoryPoints(oldHist, cleanHistory, points, model, rank, region, eventType, start, end, now, final)
 		entries[strconv.Itoa(rank)] = map[string]any{"final_score": final, "history_final_score": history, "future_rankings": future}
 	}
 	if len(entries) == 0 {
 		return 0, fmt.Errorf("insufficient ranking history")
 	}
-	data := map[string]any{"source": "local", "region": region, "event_id": eventID, "forecast_ts": now, "rank_data": entries}
+	data := map[string]any{
+		"source":       "local",
+		"region":       region,
+		"event_id":     eventID,
+		"forecast_ts":  now,
+		"history_mode": "predicted_final",
+		"rank_data":    entries,
+	}
 	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return 0, err
 	}
 	raw = append(raw, '\n')
-	path := filepath.Join(g.dataDir, "ondemand", "forecast", "local", region, "forecast", strconv.FormatInt(eventID, 10)+".json")
+	g.saveMu.Lock()
+	defer g.saveMu.Unlock()
 	if err := shared.WriteAtomic(path, raw); err != nil {
 		return 0, err
 	}
 	return len(entries), nil
+}
+
+// buildLocalHistoryPoints 累积本地预测的历史终盘分轨迹；若当前活动尚无历史预测记录，则按因果切片回溯补全每小时预测点。
+func buildLocalHistoryPoints(
+	oldHistory []externalForecastPoint,
+	cleanHistory bool,
+	points []point,
+	model *forecastModelV2,
+	rank int,
+	region, eventType string,
+	start, end, now, final int64,
+) []map[string]int64 {
+	byTS := make(map[int64]int64)
+	if cleanHistory {
+		for _, p := range oldHistory {
+			if ts := normalizeUnixSeconds(p.TS); ts > 0 {
+				byTS[ts] = p.Score
+			}
+		}
+	}
+
+	if len(byTS) < 2 && model != nil && len(points) >= 2 {
+		dur := end - start
+		minStart := start + max64(3600, dur/16)
+		cutoffEnd := now - 1800
+		if points[len(points)-1].ts < cutoffEnd {
+			cutoffEnd = points[len(points)-1].ts
+		}
+		step := int64(3600)
+		if dur > 200*step {
+			step = dur / 200
+		}
+		cursor := 0
+		for tK := minStart; tK <= cutoffEnd; tK += step {
+			for cursor < len(points) && points[cursor].ts <= tK {
+				cursor++
+			}
+			if cursor < 2 {
+				continue
+			}
+			tSnap := points[cursor-1].ts
+			if tSnap <= start+600 {
+				continue
+			}
+			if pred, _, ok := model.predict(points[:cursor], rank, region, eventType, start, end, tSnap); ok && pred > 0 {
+				byTS[tSnap] = pred
+			}
+		}
+	}
+
+	if now > 0 {
+		byTS[now] = final
+	}
+	tsList := make([]int64, 0, len(byTS))
+	for ts := range byTS {
+		tsList = append(tsList, ts)
+	}
+	sort.Slice(tsList, func(i, j int) bool { return tsList[i] < tsList[j] })
+	out := make([]map[string]int64, 0, len(tsList))
+	for _, ts := range tsList {
+		out = append(out, map[string]int64{"score": byTS[ts], "ts": ts})
+	}
+	return out
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 type point struct{ score, ts int64 }
@@ -176,6 +281,32 @@ func (g *Generator) openRankingDB(eventID int64, dirs ...string) (*sql.DB, bool,
 		return nil, false, lastErr
 	}
 	return nil, false, os.ErrNotExist
+}
+
+// queryFullRankingPoints 按 5 分钟桶采集活动开始至今的全程轨迹，供模型计算全局比例与多窗口特征。
+func queryFullRankingPoints(db *sql.DB, hasRuns bool, rank int, start, end int64) ([]point, error) {
+	if hasRuns {
+		return scanPoints(db.Query(`
+			WITH bucketed AS (
+				SELECT MAX(b.batch_id) AS batch_id, MAX(b.ts) AS ts
+				FROM sig_ranks AS sr
+				JOIN batches AS b ON b.sig_id = sr.sig_id
+				WHERE sr.rank = ? AND b.ts >= ? AND b.ts <= ?
+				GROUP BY (b.ts / 300)
+			)
+			SELECT r.score, rc.ts
+			FROM bucketed AS rc
+			JOIN runs AS r ON r.rank = ? AND r.start_batch = (
+				SELECT start_batch FROM runs
+				WHERE rank = ? AND start_batch <= rc.batch_id
+				ORDER BY start_batch DESC LIMIT 1
+			) AND r.end_batch >= rc.batch_id
+			ORDER BY rc.ts ASC`, rank, start, end, rank, rank))
+	}
+	return scanPoints(db.Query(
+		"SELECT MAX(score), MAX(ts) FROM ranking WHERE rank = ? AND ts >= ? AND ts <= ? GROUP BY (ts / 300) ORDER BY MAX(ts) ASC",
+		rank, start, end,
+	))
 }
 
 // queryRankingPoints 按分钟桶采样近 3 小时历史点，避免 1s 高频采集下 LIMIT 128 只剩两分钟导致斜率失真。
@@ -299,25 +430,30 @@ func (g *Generator) currentEvent(region string) (int64, bool) {
 	}
 	return 0, false
 }
-func (g *Generator) eventRange(region string, eventID int64) (int64, int64, error) {
+func (g *Generator) eventMeta(region string, eventID int64) (int64, int64, string, error) {
 	raw, err := os.ReadFile(filepath.Join(g.dataDir, "ondemand", region, "events.json"))
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
 	var events []struct {
-		ID    int64 `json:"id"`
-		Start int64 `json:"startAt"`
-		End   int64 `json:"aggregateAt"`
+		ID    int64  `json:"id"`
+		Start int64  `json:"startAt"`
+		End   int64  `json:"aggregateAt"`
+		Type  string `json:"eventType"`
 	}
 	if err := json.Unmarshal(raw, &events); err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
 	for _, e := range events {
 		if e.ID == eventID {
-			return e.Start / 1000, e.End / 1000, nil
+			evType := e.Type
+			if evType == "" {
+				evType = "marathon"
+			}
+			return e.Start / 1000, e.End / 1000, evType, nil
 		}
 	}
-	return 0, 0, fmt.Errorf("event %d not found", eventID)
+	return 0, 0, "", fmt.Errorf("event %d not found", eventID)
 }
 
 func (g *Generator) HandleRefresh(w http.ResponseWriter, r *http.Request) {
