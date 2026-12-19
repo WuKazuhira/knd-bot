@@ -32,6 +32,15 @@ if not config.path.is_file():
 AUTOCHAT_DATA_PATH = DATA_PATH / "chat/autochat"
 GROUP_IDLE_TIMEOUT = 3 * 60 * 60
 
+_JSON_PROVIDER_EXTRA_BODY = {
+    "google": {"generation_config": {"response_mime_type": "application/json"}},
+    "gg": {"generation_config": {"response_mime_type": "application/json"}},
+    "futureppo": {"generation_config": {"response_mime_type": "application/json"}},
+    "futureppo-b": {"generation_config": {"response_mime_type": "application/json"}},
+}
+_USER_ID_DIGITS_RE = re.compile(r"\d{5,15}")
+_PLACEHOLDER_PROFILES = {"", "无", "暂无", "无变化", "无更新", "没有", "null", "none", "n/a"}
+
 
 def truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "..."
@@ -66,23 +75,63 @@ def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
         return default
 
 
-def _parse_reply(resp: ChatSessionResponse) -> str:
-    text = resp.result.strip()
-    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
+def _extract_json_value(raw: str) -> Any:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    candidates: list[str] = []
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
     if fence:
-        text = fence.group(1)
+        candidates.append(fence.group(1).strip())
+    candidates.append(text)
     decoder = json.JSONDecoder()
-    for marker in re.finditer(r"[\[{]", text):
-        try:
-            data, _ = decoder.raw_decode(text, marker.start())
-        except json.JSONDecodeError:
-            continue
-        if isinstance(data, dict) and "reply" in data and "user_updates" in data:
-            return json.dumps(data, ensure_ascii=False)
-    raise ValueError("自动聊天回复缺少 reply 或 user_updates")
+    for candidate in candidates:
+        for marker in re.finditer(r"[\[{]", candidate):
+            try:
+                data, _ = decoder.raw_decode(candidate, marker.start())
+                return data
+            except json.JSONDecodeError:
+                continue
+    return None
 
 
-async def _query_llm(model, prompt: str, *, timeout, max_tokens, process_func=None):
+def _parse_reply(resp: ChatSessionResponse) -> str:
+    data = _extract_json_value(resp.result)
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        data = data[0]
+    if isinstance(data, dict) and ("reply" in data or "user_updates" in data):
+        reply = data.get("reply")
+        data["reply"] = reply if isinstance(reply, str) else ("" if reply is None else str(reply))
+        if not isinstance(data.get("user_updates"), (list, dict)):
+            data["user_updates"] = []
+        return json.dumps(data, ensure_ascii=False)
+    logger.warning(f"自动聊天回复解析失败，原始输出: {truncate(resp.result, 240)}")
+    raise ValueError("自动聊天回复缺少有效 JSON")
+
+
+def _parse_um_only(resp: ChatSessionResponse) -> str:
+    data = _extract_json_value(resp.result)
+    if isinstance(data, list):
+        return json.dumps({"user_updates": data}, ensure_ascii=False)
+    if isinstance(data, dict):
+        updates = data.get("user_updates")
+        if updates is None:
+            updates = data.get("updates")
+        if isinstance(updates, (list, dict)):
+            return json.dumps({"user_updates": updates}, ensure_ascii=False)
+    logger.warning(f"用户记忆增量解析失败，原始输出: {truncate(resp.result, 240)}")
+    raise ValueError("用户记忆响应缺少有效 user_updates")
+
+
+async def _query_llm(
+    model,
+    prompt: str,
+    *,
+    timeout,
+    max_tokens,
+    process_func=None,
+    provider_extra_body: dict[str, dict[str, Any]] | None = None,
+):
     session = ChatSession()
     session.append_user_content(prompt, verbose=False)
     response = await session.get_response(
@@ -90,6 +139,7 @@ async def _query_llm(model, prompt: str, *, timeout, max_tokens, process_func=No
         timeout=_bounded_int(timeout, 300, 10, 900),
         max_tokens=_bounded_int(max_tokens, 2048, 1, 32768),
         process_func=process_func,
+        provider_extra_body=provider_extra_body,
     )
     return response.result
 
@@ -135,36 +185,86 @@ def get_memory_db(group_id: int) -> FileDB:
     return _memory_dbs[group_id]
 
 
+def _parse_user_id(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = int(text)
+        return val if val > 0 else None
+    except ValueError:
+        pass
+    match = _USER_ID_DIGITS_RE.search(text)
+    return int(match.group(0)) if match else None
+
+
+def _normalize_str_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    if isinstance(value, (list, tuple)):
+        items: list[str] = []
+        for item in value:
+            stripped = str(item or "").strip()
+            if stripped:
+                items.append(stripped)
+        return items
+    return []
+
+
 def update_user_memory(
     group_id: int,
     user_id: int,
     new_names=None,
     wrong_names=None,
     profile_update: str | None = None,
-    event_update: str | None = None,
-):
+    event_update: str | list[str] | None = None,
+) -> bool:
     db = get_memory_db(group_id)
     ums = dict(db.get("ums") or {})
     key = str(user_id)
-    cur = dict(ums.get(key) or {})
+    before = dict(ums.get(key) or {})
+    cur = {
+        "names": list(before.get("names", []) or []),
+        **({ "profile": before["profile"] } if before.get("profile") else {}),
+        **({ "recent_events": [list(ev) for ev in (before.get("recent_events") or [])] } if before.get("recent_events") else {}),
+    }
+
     names = list(cur.get("names", []) or [])
-    wrong = {name for name in wrong_names if isinstance(name, str)} if isinstance(wrong_names, list) else set()
+    wrong = set(_normalize_str_list(wrong_names))
     names = [n for n in names if n not in wrong]
-    for name in new_names or []:
-        name = str(name or "").strip()
-        if name and name not in names and name not in wrong:
+    for name in _normalize_str_list(new_names):
+        if name not in names and name not in wrong:
             names.append(name)
     max_names = int(config.get("chat.mem.um_max_names", 10) or 10)
     cur["names"] = names[-max_names:]
-    if profile_update:
-        cur["profile"] = str(profile_update).strip()
-    if event_update:
+
+    prof_str = str(profile_update or "").strip()
+    if prof_str and prof_str.lower() not in _PLACEHOLDER_PROFILES:
+        cur["profile"] = prof_str
+
+    new_events = _normalize_str_list(event_update)
+    if new_events:
         events = list(cur.get("recent_events", []) or [])
-        events.append([time.time(), str(event_update).strip()])
+        existing_texts = {str(ev[1]).strip() for ev in events if isinstance(ev, (list, tuple)) and len(ev) >= 2}
         max_events = int(config.get("chat.mem.um_max_events", 5) or 5)
-        cur["recent_events"] = events[-max_events:]
+        for ev_text in new_events:
+            if ev_text.lower() in _PLACEHOLDER_PROFILES or ev_text in existing_texts:
+                continue
+            events.append([time.time(), ev_text])
+            existing_texts.add(ev_text)
+        if events:
+            cur["recent_events"] = events[-max_events:]
+
+    if cur == before:
+        return False
     ums[key] = cur
     db.set("ums", ums)
+    return True
 
 
 @dataclass
@@ -239,6 +339,153 @@ def format_msgs(msgs: list[ChatMessage]) -> str:
     return "\n".join(lines)
 
 
+def format_um_text(group_id: int, recent: list[ChatMessage], self_id: str) -> str:
+    speakers: dict[int, str] = {}
+    for msg in reversed(recent):
+        if str(msg.user_id) == str(self_id):
+            continue
+        if msg.user_id not in speakers:
+            speakers[msg.user_id] = msg.nickname or str(msg.user_id)
+
+    limit = max(int(config.get("chat.mem.um_num", 3) or 3), 8)
+    selected = list(speakers.items())[:limit]
+    if not selected:
+        return ""
+
+    ums = get_memory_db(group_id).get("ums") or {}
+    lines: list[str] = []
+    for uid, nickname in selected:
+        cur = ums.get(str(uid))
+        if isinstance(cur, dict) and (cur.get("profile") or cur.get("recent_events") or cur.get("names")):
+            names = [str(n) for n in (cur.get("names") or []) if n]
+            header = f"- {uid}（当前昵称: {nickname}"
+            if names:
+                header += f"；曾用名: {'、'.join(names)}"
+            header += "）"
+            lines.append(header)
+            lines.append(f"  画像: {cur.get('profile') or '暂无'}")
+            events = cur.get("recent_events") or []
+            if events:
+                ev_parts: list[str] = []
+                for ev in events[-3:]:
+                    if not isinstance(ev, (list, tuple)) or len(ev) < 2:
+                        continue
+                    try:
+                        ts_str = datetime.fromtimestamp(float(ev[0])).strftime("%m-%d")
+                    except (TypeError, ValueError, OSError):
+                        ts_str = "未知"
+                    ev_parts.append(f"[{ts_str}] {ev[1]}")
+                if ev_parts:
+                    lines.append(f"  近期事件: {'；'.join(ev_parts)}")
+        else:
+            lines.append(
+                f"- {uid}（当前昵称: {nickname}）\n"
+                "  画像: 暂无（如发言透露爱好、性格、常玩内容或身份，请为其建立初步画像）"
+            )
+    return (
+        "以下是近期发言群友的用户记忆（已有画像请在保留旧信息的基础上增量更新，"
+        "暂无画像请根据发言建立初步画像）：\n" + "\n".join(lines)
+    )
+
+
+def _apply_user_updates(
+    group_id: int,
+    raw_updates: Any,
+    recent: list[ChatMessage],
+    self_id: str,
+) -> list[int]:
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_updates, list):
+        items = [u for u in raw_updates if isinstance(u, dict)]
+    elif isinstance(raw_updates, dict):
+        for k, v in raw_updates.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("user_id", k)
+                items.append(item)
+    if not items:
+        logger.debug(f"群 {group_id} 本轮无有效用户记忆变更 (raw=0)")
+        return []
+
+    recent_user_ids = {m.user_id for m in recent if str(m.user_id) != str(self_id)}
+    latest_nickname: dict[int, str] = {}
+    for m in reversed(recent):
+        if m.user_id not in latest_nickname and m.nickname:
+            latest_nickname[m.user_id] = m.nickname
+
+    updated: list[int] = []
+    for update in items:
+        uid = _parse_user_id(update.get("user_id"))
+        if uid is None or uid not in recent_user_ids:
+            continue
+        names = _normalize_str_list(update.get("new_name")) + _normalize_str_list(update.get("new_names"))
+        if uid in latest_nickname:
+            names.append(latest_nickname[uid])
+        wrong_names = _normalize_str_list(update.get("wrong_names"))
+        profile = update.get("profile") or update.get("profile_update")
+        events = _normalize_str_list(update.get("new_event")) + _normalize_str_list(update.get("new_events"))
+        if update_user_memory(
+            group_id,
+            uid,
+            new_names=names,
+            wrong_names=wrong_names,
+            profile_update=profile,
+            event_update=events,
+        ):
+            updated.append(uid)
+
+    if updated:
+        logger.info(f"群 {group_id} 更新用户记忆: {updated}")
+    else:
+        logger.debug(f"群 {group_id} 本轮无有效用户记忆变更 (raw={len(items)})")
+    return updated
+
+
+async def _load_recent_messages(group_id: int, fallback_msg: ChatMessage) -> list[ChatMessage]:
+    rows = await query_recent_msg(group_id, int(config.get("chat.history_msg_num", 20) or 20))
+    recent = [_to_message(row) for row in rows]
+    recent = [m for m in recent if not get_plain_text(m).startswith("/")]
+    if not any(m.msg_id == fallback_msg.msg_id for m in recent):
+        recent.append(fallback_msg)
+    recent.sort(key=lambda message: message.time)
+    return recent
+
+
+async def _refresh_user_memory(group_id: int, trigger_msg: ChatMessage, self_id: str):
+    if not is_chat_enabled(group_id) or not is_autochat_enabled(group_id):
+        return
+    recent = await _load_recent_messages(group_id, trigger_msg)
+    um_text = format_um_text(group_id, recent, self_id)
+    if not um_text:
+        return
+    recent_text = format_msgs(recent)
+    um_prompt = (
+        "请阅读以下群聊记录与已有用户记忆，仅提取或增量更新有信息量的群友用户记忆。\n"
+        f"{um_text}\n\n"
+        f"最近聊天记录：\n```\n{recent_text}\n```\n\n"
+        "规则：\n"
+        "1. `user_id` 必须使用聊天记录中的数字 QQ 号，不要更新机器人自己。\n"
+        "2. 已有画像 `暂无` 且发言透露爱好、性格、游戏或身份时，建立简短准确的 `profile`（100字以内）。\n"
+        "3. 已有画像如有新稳定特征，在保留旧信息的基础上合并更新，不要丢失旧特征。\n"
+        "4. 若有近期值得记录的动态、计划、抽卡/游戏或生活趣事，简要写入 `new_event`（单句，不要与 `profile` 重复）。\n"
+        "5. 只输出有实质信息或需要新建/补全的用户；若确实无需更新，输出 `{\"user_updates\": []}`。\n\n"
+        "严格输出 JSON：\n"
+        "{\"user_updates\": [{\"user_id\": 12345, \"new_name\": \"\", \"wrong_names\": [], \"profile\": \"\", \"new_event\": \"\"}]}"
+    )
+    response = await _query_llm(
+        config.get("chat.llm.model"),
+        um_prompt,
+        timeout=config.get("chat.llm.timeout", 180),
+        max_tokens=config.get("chat.llm.max_tokens", 2048),
+        process_func=_parse_um_only,
+        provider_extra_body=_JSON_PROVIDER_EXTRA_BODY,
+    )
+    if not is_chat_enabled(group_id) or not is_autochat_enabled(group_id):
+        return
+    resp = json.loads(response)
+    _apply_user_updates(group_id, resp.get("user_updates"), recent, self_id)
+
+
 @dataclass
 class GroupStatus:
     group_id: int
@@ -246,6 +493,8 @@ class GroupStatus:
     self_msg_ids: list[int]
     last_check_willing_time: float | None
     last_reply_time: float | None
+    msgs_since_um: int = 0
+    last_um_time: float | None = None
 
     @staticmethod
     def load(group_id: int):
@@ -256,6 +505,8 @@ class GroupStatus:
             self_msg_ids=list(data.get("self_msg_ids", [])),
             last_check_willing_time=data.get("last_check_willing_time"),
             last_reply_time=data.get("last_reply_time"),
+            msgs_since_um=int(data.get("msgs_since_um", 0) or 0),
+            last_um_time=data.get("last_um_time"),
         )
 
     def save(self):
@@ -264,6 +515,8 @@ class GroupStatus:
             "self_msg_ids": self.self_msg_ids,
             "last_check_willing_time": self.last_check_willing_time,
             "last_reply_time": self.last_reply_time,
+            "msgs_since_um": self.msgs_since_um,
+            "last_um_time": self.last_um_time,
         })
 
 
@@ -302,9 +555,19 @@ async def chat(msg: ChatMessage, self_id: str):
     old = status.willingness
     status.willingness = min(float(config.get("chat.willing.limit", 1.5)), max(0.0, status.willingness + delta))
     status.last_check_willing_time = time.time()
+    status.msgs_since_um += 1
     status.save()
     if random.random() > min(status.willingness, 1.0):
         logger.info(f"群 {msg.group_id} 意愿值 {old:.4f}->{status.willingness:.4f}，不回复")
+        um_interval = _bounded_int(config.get("chat.mem.um_update_msg_interval", 25), 25, 5, 500)
+        um_cooldown = _bounded_int(config.get("chat.mem.um_update_min_seconds", 1800), 1800, 60, 86400)
+        if status.msgs_since_um >= um_interval and (
+            not status.last_um_time or time.time() - status.last_um_time >= um_cooldown
+        ):
+            status.msgs_since_um = 0
+            status.last_um_time = time.time()
+            status.save()
+            await _refresh_user_memory(msg.group_id, msg, self_id)
         return
 
     logger.info(f"群 {msg.group_id} 意愿值 {old:.4f}->{status.willingness:.4f}，决定回复 {msg.msg_id}")
@@ -312,13 +575,9 @@ async def chat(msg: ChatMessage, self_id: str):
 
     if not is_chat_enabled(msg.group_id) or not is_autochat_enabled(msg.group_id):
         return
-    rows = await query_recent_msg(msg.group_id, int(config.get("chat.history_msg_num", 20) or 20))
-    recent = [_to_message(row) for row in rows]
-    recent = [m for m in recent if not get_plain_text(m).startswith("/")]
-    if not any(m.msg_id == msg.msg_id for m in recent):
-        recent.append(msg)
-    recent.sort(key=lambda message: message.time)
+    recent = await _load_recent_messages(msg.group_id, msg)
     recent_text = format_msgs(recent)
+    um_text = format_um_text(msg.group_id, recent, self_id)
 
     summary_prompt = config.get("summary.prompt", "请总结以下聊天记录：\n{text}").format(text=recent_text)
     summary = await _query_llm(
@@ -332,15 +591,19 @@ async def chat(msg: ChatMessage, self_id: str):
     persona = get_group_persona(persona_cfg, msg.group_id)
     framework = config.get("chat.prompt.framework", "{recent_text}\n请回复。")
     bot = get_bot(self_id)
-    member = await bot.get_group_member_info(group_id=msg.group_id, user_id=int(self_id), no_cache=True)
+    try:
+        member = await bot.get_group_member_info(group_id=msg.group_id, user_id=int(self_id), no_cache=True)
+        self_name = member.get("card") or member.get("nickname") or "bot"
+    except Exception:
+        self_name = "bot"
     full_prompt = framework.format(
         self_id=self_id,
-        self_name=member.get("card") or member.get("nickname") or "bot",
+        self_name=self_name,
         persona=persona,
         recent_text=f"以下是最近的聊天记录:\n```\n{recent_text}\n```\n摘要：{summary}",
         em_text="",
         sm_text="",
-        um_text="",
+        um_text=um_text,
     )
 
     response = await _query_llm(
@@ -349,37 +612,15 @@ async def chat(msg: ChatMessage, self_id: str):
         timeout=config.get("chat.llm.timeout", 180),
         max_tokens=config.get("chat.llm.max_tokens", 2048),
         process_func=_parse_reply,
+        provider_extra_body=_JSON_PROVIDER_EXTRA_BODY,
     )
     if not is_chat_enabled(msg.group_id) or not is_autochat_enabled(msg.group_id):
         return
     resp = json.loads(response)
-    user_updates = resp.get("user_updates", [])
-    if isinstance(user_updates, list):
-        recent_user_ids = {m.user_id for m in recent}
-        for update in user_updates:
-            if not isinstance(update, dict):
-                continue
-            try:
-                uid = int(update.get("user_id"))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if uid not in recent_user_ids:
-                continue
-            names = []
-            if update.get("new_name"):
-                names.append(update.get("new_name"))
-            for m in reversed(recent):
-                if m.user_id == uid and m.nickname:
-                    names.append(m.nickname)
-                    break
-            update_user_memory(
-                msg.group_id,
-                uid,
-                new_names=names,
-                wrong_names=update.get("wrong_names"),
-                profile_update=update.get("profile"),
-                event_update=update.get("new_event"),
-            )
+    _apply_user_updates(msg.group_id, resp.get("user_updates"), recent, self_id)
+    status.msgs_since_um = 0
+    status.last_um_time = time.time()
+    status.save()
 
     for idx, key in enumerate(("reply", "reply2"), start=1):
         text = resp.get(key)

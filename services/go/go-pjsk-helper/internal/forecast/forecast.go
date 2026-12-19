@@ -20,6 +20,10 @@ import (
 var regions = []string{"jp", "tw", "cn"}
 var ranks = []int{10, 20, 30, 40, 50, 100, 200, 300, 400, 500, 1000, 2000, 3000, 4000, 5000, 10000, 50000, 100000}
 
+type forecastPredictor interface {
+	predict(pts []point, rank int, region, eventType string, startTS, endTS, t0 int64) (int64, []map[string]int64, bool)
+}
+
 type Generator struct {
 	dataDir string
 	sources map[string]SourceConfig
@@ -28,6 +32,7 @@ type Generator struct {
 	lastErr map[string]time.Time
 	saveMu  sync.Mutex
 	modelV2 modelV2Cache
+	modelV3 modelV3Cache
 }
 
 func NewGenerator(dataDir string, settingsPath ...string) *Generator {
@@ -99,7 +104,12 @@ func (g *Generator) Generate(ctx context.Context, region string, eventID int64) 
 	g.saveMu.Unlock()
 	cleanHistory := hasOld && oldFile.HistoryMode == "predicted_final"
 
-	model := g.modelV2.get(g.dataDir)
+	var model forecastPredictor
+	if m3 := g.modelV3.get(g.dataDir); m3 != nil {
+		model = m3
+	} else if m2 := g.modelV2.get(g.dataDir); m2 != nil {
+		model = m2
+	}
 	entries := map[string]map[string]any{}
 	now := time.Now().Unix()
 	for _, rank := range ranks {
@@ -186,7 +196,7 @@ func buildLocalHistoryPoints(
 	oldHistory []externalForecastPoint,
 	cleanHistory bool,
 	points []point,
-	model *forecastModelV2,
+	model forecastPredictor,
 	rank int,
 	region, eventType string,
 	start, end, now, final int64,

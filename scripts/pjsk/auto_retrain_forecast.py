@@ -103,17 +103,22 @@ def load_last_info(model_dir: str):
     return state, report, last_ts
 
 
-def validate_and_gate(staged_dir: str, cur_report):
-    staged_model_path = os.path.join(staged_dir, "forecast_model_v2.json")
+def validate_and_gate(staged_dir: str, cur_report, schema_version: int = 2):
+    model_name = f"forecast_model_v{schema_version}.json"
+    staged_model_path = os.path.join(staged_dir, model_name)
     staged_report_path = os.path.join(staged_dir, "report.json")
     if not (os.path.exists(staged_model_path) and os.path.exists(staged_report_path)):
-        return False, "staging output missing forecast_model_v2.json or report.json", None
+        return False, f"staging output missing {model_name} or report.json", None
 
     model = read_json(staged_model_path)
     report = read_json(staged_report_path)
-    if model.get("schema_version") != 2 or model.get("n_features") != 47:
+    expected_features = 65 if schema_version == 3 else 47
+    if model.get("schema_version") != schema_version or model.get("n_features") != expected_features:
         return False, "invalid model schema or feature count", report
-    if not model.get("lgb_folds") or not model.get("resnet_folds"):
+    if schema_version == 3:
+        if not (model.get("lgb_folds") and model.get("xgb_folds") and model.get("seq_folds") and model.get("mlp_folds")):
+            return False, "empty v3 model folds", report
+    elif not model.get("lgb_folds") or not model.get("resnet_folds"):
         return False, "empty model folds", report
 
     ens = report.get("oof_ensemble", {})
@@ -139,16 +144,17 @@ def validate_and_gate(staged_dir: str, cur_report):
     return True, "accepted", report
 
 
-def promote_staged(staged_dir: str, model_dir: str) -> None:
+def promote_staged(staged_dir: str, model_dir: str, schema_version: int = 2) -> None:
+    model_name = f"forecast_model_v{schema_version}.json"
     prev_dir = os.path.join(model_dir, ".prev")
     os.makedirs(prev_dir, exist_ok=True)
-    for name in ("forecast_model_v2.json", "report.json"):
+    for name in (model_name, "report.json"):
         cur = os.path.join(model_dir, name)
         if os.path.exists(cur):
             shutil.copy2(cur, os.path.join(prev_dir, name))
 
     # 先拷贝到目标目录同文件系统的 .next 临时文件，再逐个 os.replace 保证原子性
-    for name in ("report.json", "forecast_model_v2.json"):
+    for name in ("report.json", model_name):
         src = os.path.join(staged_dir, name)
         dst = os.path.join(model_dir, name)
         tmp = os.path.join(model_dir, f".{name}.next.{os.getpid()}")
@@ -160,6 +166,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Monthly off-event forecast model retrainer")
     ap.add_argument("--data-dir", default="/home/kazuhira/KNDBOT/data/pjsk")
     ap.add_argument("--model-dir", default="")
+    ap.add_argument("--schema-version", type=int, default=2, choices=[2, 3])
     ap.add_argument("--min-days", type=float, default=30.0)
     ap.add_argument("--margin-minutes", type=float, default=30.0)
     ap.add_argument("--nice", type=int, default=10)
@@ -167,7 +174,8 @@ def main() -> int:
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
-    model_dir = args.model_dir or os.path.join(args.data_dir, "ondemand", "forecast", "models", "model_v2")
+    model_sub = f"model_v{args.schema_version}"
+    model_dir = args.model_dir or os.path.join(args.data_dir, "ondemand", "forecast", "models", model_sub)
     os.makedirs(model_dir, exist_ok=True)
 
     lock_path = os.path.join(model_dir, ".retrain.lock")
@@ -221,7 +229,7 @@ def main() -> int:
             pass
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    train_script = os.path.join(script_dir, "train_forecast.py")
+    train_script = os.path.join(script_dir, "train_forecast_v3.py" if args.schema_version == 3 else "train_forecast.py")
     staged_dir = os.path.join(model_dir, ".staging")
     shutil.rmtree(staged_dir, ignore_errors=True)
     os.makedirs(staged_dir, exist_ok=True)
@@ -240,7 +248,7 @@ def main() -> int:
         print(f"[auto-retrain] training failed with exit code {proc.returncode}")
         return proc.returncode
 
-    ok, reason, staged_report = validate_and_gate(staged_dir, cur_report)
+    ok, reason, staged_report = validate_and_gate(staged_dir, cur_report, args.schema_version)
     if not ok:
         new_state["last_decision"] = f"rejected: {reason}"
         new_state["last_rejected_report"] = staged_report
@@ -249,7 +257,7 @@ def main() -> int:
         shutil.rmtree(staged_dir, ignore_errors=True)
         return 0
 
-    promote_staged(staged_dir, model_dir)
+    promote_staged(staged_dir, model_dir, args.schema_version)
     shutil.rmtree(staged_dir, ignore_errors=True)
 
     done_ts = time.time()

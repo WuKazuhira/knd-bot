@@ -25,7 +25,8 @@ type lgbTreeNode struct {
 }
 
 type lgbFoldModel struct {
-	Trees [][]lgbTreeNode `json:"trees"`
+	Strict bool            `json:"strict,omitempty"`
+	Trees  [][]lgbTreeNode `json:"trees"`
 }
 
 type resnetFoldModel struct {
@@ -312,6 +313,10 @@ func extractModelV2Features(pts []point, rank int, region, eventType string, sta
 }
 
 func evalLGBTrees(trees [][]lgbTreeNode, x []float64) float64 {
+	return evalTreesWithMode(trees, x, false)
+}
+
+func evalTreesWithMode(trees [][]lgbTreeNode, x []float64, strict bool) float64 {
 	var sum float64
 	for _, nodes := range trees {
 		idx := 0
@@ -328,7 +333,13 @@ func evalLGBTrees(trees [][]lgbTreeNode, x []float64) float64 {
 				} else {
 					idx = nd.Right
 				}
-			} else if v <= nd.Thresh {
+				continue
+			}
+			goLeft := v <= nd.Thresh
+			if strict {
+				goLeft = float32(v) < float32(nd.Thresh)
+			}
+			if goLeft {
 				idx = nd.Left
 			} else {
 				idx = nd.Right
@@ -339,6 +350,11 @@ func evalLGBTrees(trees [][]lgbTreeNode, x []float64) float64 {
 }
 
 func silu(v float64) float64 {
+	if v < -60 {
+		v = -60
+	} else if v > 60 {
+		v = 60
+	}
 	return v / (1.0 + math.Exp(-v))
 }
 
@@ -357,32 +373,21 @@ func linearVec(x []float64, w [][]float64, b []float64, applySiLU bool) []float6
 	return out
 }
 
-func evalResNetFold(m *resnetFoldModel, tab, segW []float64) (float64, []float64) {
-	xn := make([]float64, len(tab))
-	for i, v := range tab {
-		xn[i] = (v - m.Mean[i]) / m.Std[i]
-	}
-	h := linearVec(xn, m.InpW, m.InpB, true)
-
-	b1 := linearVec(h, m.B1W1, m.B1B1, true)
-	b1 = linearVec(b1, m.B1W2, m.B1B2, false)
+func applyResBlock(h []float64, w1 [][]float64, b1 []float64, w2 [][]float64, b2 []float64) {
+	z := linearVec(h, w1, b1, true)
+	z = linearVec(z, w2, b2, false)
 	for i := range h {
-		h[i] = silu(h[i] + b1[i])
+		h[i] = silu(h[i] + z[i])
 	}
+}
 
-	b2 := linearVec(h, m.B2W1, m.B2B1, true)
-	b2 = linearVec(b2, m.B2W2, m.B2B2, false)
-	for i := range h {
-		h[i] = silu(h[i] + b2[i])
-	}
-
-	res := m.HeadB
-	for i, wVal := range m.HeadW {
+func trajProbsFromHidden(h, headW []float64, headB float64, trajW1 [][]float64, trajB1 []float64, trajW2 [][]float64, trajB2, segW []float64) (float64, []float64) {
+	res := headB
+	for i, wVal := range headW {
 		res += wVal * h[i]
 	}
-
-	th := linearVec(h, m.TrajW1, m.TrajB1, true)
-	logits := linearVec(th, m.TrajW2, m.TrajB2, false)
+	th := linearVec(h, trajW1, trajB1, true)
+	logits := linearVec(th, trajW2, trajB2, false)
 
 	raw := make([]float64, len(logits))
 	maxLogit := math.Inf(-1)
@@ -410,6 +415,69 @@ func evalResNetFold(m *resnetFoldModel, tab, segW []float64) (float64, []float64
 		}
 	}
 	return res, probs
+}
+
+func evalResNetFold(m *resnetFoldModel, tab, segW []float64) (float64, []float64) {
+	xn := make([]float64, len(tab))
+	for i, v := range tab {
+		xn[i] = (v - m.Mean[i]) / m.Std[i]
+	}
+	h := linearVec(xn, m.InpW, m.InpB, true)
+	applyResBlock(h, m.B1W1, m.B1B1, m.B1W2, m.B1B2)
+	applyResBlock(h, m.B2W1, m.B2B1, m.B2W2, m.B2B2)
+	return trajProbsFromHidden(h, m.HeadW, m.HeadB, m.TrajW1, m.TrajB1, m.TrajW2, m.TrajB2, segW)
+}
+
+func expandFutureTrajectory(curS, finalF float64, finalScore, t0, endTS int64, trajSum []float64) []map[string]int64 {
+	nSegs := len(trajSum)
+	norm := make([]float64, nSegs)
+	var trajNorm float64
+	for _, v := range trajSum {
+		trajNorm += v
+	}
+	if trajNorm <= 0 {
+		for k := range norm {
+			norm[k] = 1.0 / float64(nSegs)
+		}
+	} else {
+		for k, v := range trajSum {
+			norm[k] = v / trajNorm
+		}
+	}
+
+	const subSteps = 4
+	totalPts := nSegs * subSteps
+	future := make([]map[string]int64, 0, totalPts)
+	rem := float64(endTS - t0)
+	deltaTotal := finalF - curS
+	if deltaTotal < 0 {
+		deltaTotal = 0
+	}
+	cumPrev := 0.0
+	prevScore := int64(math.Round(curS))
+	for k := 0; k < nSegs; k++ {
+		segShare := norm[k]
+		for s := 1; s <= subSteps; s++ {
+			fracInSeg := float64(s) / float64(subSteps)
+			cum := cumPrev + segShare*fracInSeg
+			idx := k*subSteps + s
+			ts := t0 + int64(math.Round(rem*float64(idx)/float64(totalPts)))
+			if idx == totalPts || ts > endTS {
+				ts = endTS
+			}
+			sc := int64(math.Round(curS + deltaTotal*cum))
+			if idx == totalPts {
+				sc = finalScore
+			}
+			if sc < prevScore {
+				sc = prevScore
+			}
+			prevScore = sc
+			future = append(future, map[string]int64{"score": sc, "ts": ts})
+		}
+		cumPrev += segShare
+	}
+	return future
 }
 
 func (m *forecastModelV2) predict(pts []point, rank int, region, eventType string, startTS, endTS, t0 int64) (finalScore int64, future []map[string]int64, ok bool) {
@@ -446,53 +514,5 @@ func (m *forecastModelV2) predict(pts []point, rank int, region, eventType strin
 		finalF = curS
 	}
 	finalScore = int64(math.Round(finalF))
-
-	var trajNorm float64
-	for _, v := range trajSum {
-		trajNorm += v
-	}
-	if trajNorm <= 0 {
-		for k := range trajSum {
-			trajSum[k] = 1.0 / float64(modelV2TrajSegs)
-		}
-	} else {
-		for k := range trajSum {
-			trajSum[k] /= trajNorm
-		}
-	}
-
-	// 将 16 段预测增量按每段 4 等分平滑展开为 64 个未来轨迹点
-	const subSteps = 4
-	totalPts := modelV2TrajSegs * subSteps
-	future = make([]map[string]int64, 0, totalPts)
-	rem := float64(endTS - t0)
-	deltaTotal := finalF - curS
-	if deltaTotal < 0 {
-		deltaTotal = 0
-	}
-	cumPrev := 0.0
-	prevScore := int64(math.Round(curS))
-	for k := 0; k < modelV2TrajSegs; k++ {
-		segShare := trajSum[k]
-		for s := 1; s <= subSteps; s++ {
-			fracInSeg := float64(s) / float64(subSteps)
-			cum := cumPrev + segShare*fracInSeg
-			idx := k*subSteps + s
-			ts := t0 + int64(math.Round(rem*float64(idx)/float64(totalPts)))
-			if idx == totalPts || ts > endTS {
-				ts = endTS
-			}
-			sc := int64(math.Round(curS + deltaTotal*cum))
-			if idx == totalPts {
-				sc = finalScore
-			}
-			if sc < prevScore {
-				sc = prevScore
-			}
-			prevScore = sc
-			future = append(future, map[string]int64{"score": sc, "ts": ts})
-		}
-		cumPrev += segShare
-	}
-	return finalScore, future, true
+	return finalScore, expandFutureTrajectory(curS, finalF, finalScore, t0, endTS, trajSum), true
 }

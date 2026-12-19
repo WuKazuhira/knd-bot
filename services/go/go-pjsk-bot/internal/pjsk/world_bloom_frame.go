@@ -17,9 +17,9 @@ import (
 	"github.com/kazuhira/go-pjsk-bot/internal/store"
 )
 
-var worldBloomFrameIDs = map[string]int{
-	"100": 20001, "tb": 20001,
-	"1000": 20002, "tk": 20002,
+var worldBloomFrameColorTop100 = map[string]bool{
+	"100": true, "tb": true,
+	"1000": false, "tk": false,
 }
 
 type worldBloomFrameArgs struct {
@@ -52,7 +52,7 @@ func (m *WorldBloomFrameModule) Register(r *router.Router) {
 	r.Register("wl边框", nil, m.handle)
 }
 
-const worldBloomFrameUsage = "用法：wl边框 wl3 <100/tb 或 1000/tk> <1或6个角色缩写> [卡牌ID] [花前/花后] [名=玩家名]\n玩家名支持 名=、名字=、name=、昵称=、id=；含空格时加引号，如 名=\"小明 同学\"。\n1个角色会重复6次；未指定卡牌时优先使用绑定账号的队长卡，否则随机。\n国服 cnwl边框，台服 twwl边框；help/帮助/说明/用法 查看本说明。"
+const worldBloomFrameUsage = "用法：wl边框 <wl2/wl3> <100/tb 或 1000/tk> <角色缩写> [卡牌ID] [花前/花后] [名=玩家名]\nwl2 单角色边框仅传 1 个角色缩写；wl3 六部件边框支持 1 个或 6 个角色缩写（1个会重复6次）。\n玩家名支持 名=、名字=、name=、昵称=、id=；含空格时加引号，如 名=\"小明 同学\"。\n未指定卡牌时优先使用绑定账号的队长卡、称号和昵称，否则随机。\n国服 cnwl边框，台服 twwl边框；help/帮助/说明/用法 查看本说明。"
 
 func (m *WorldBloomFrameModule) SetHelpDelegate(delegate func(router.Request) bool) {
 	m.helpDelegate = delegate
@@ -81,57 +81,85 @@ func parseWorldBloomFrameArgs(raw string, aliases *cards.CharaAliasResolver) (wo
 		}
 	}
 	if len(tokens) < 3 {
-		return parsed, fmt.Errorf("参数不足：格式为 wl边框 wl3 100/tb <角色缩写> [卡牌ID] [花前/花后]")
+		return parsed, fmt.Errorf("参数不足：格式为 wl边框 <wl2/wl3> <100/tb 或 1000/tk> <角色缩写> [卡牌ID] [花前/花后]")
 	}
-	if strings.ToLower(tokens[0]) != "wl3" {
-		return parsed, fmt.Errorf("暂不支持该边框类型，目前仅支持 wl3")
+	mode := strings.ToLower(tokens[0])
+	if mode != "wl2" && mode != "wl3" {
+		return parsed, fmt.Errorf("暂不支持该边框类型，目前仅支持 wl2 和 wl3")
 	}
-	frameID, ok := worldBloomFrameIDs[strings.ToLower(tokens[1])]
+	isTop100, ok := worldBloomFrameColorTop100[strings.ToLower(tokens[1])]
 	if !ok {
 		return parsed, fmt.Errorf("边框颜色仅支持 100/tb 或 1000/tk")
 	}
 
-	roleTokens, optional := tokens[2:], []string{}
-	if len(roleTokens) >= 6 {
-		optional = roleTokens[6:]
-		roleTokens = roleTokens[:6]
-	} else {
-		secondIsNumeric := false
-		if len(roleTokens) >= 2 {
-			_, secondIsNumeric = parseIntToken(roleTokens[1])
+	rest, optional := tokens[2:], []string{}
+	if mode == "wl2" {
+		optional = rest[1:]
+		if len(optional) > 0 && aliases != nil {
+			if _, isNum := parseIntToken(optional[0]); !isNum && aliases.Resolve(strings.ToLower(optional[0])) > 0 {
+				return parsed, fmt.Errorf("wl2 单角色边框仅支持提供 1 个角色缩写")
+			}
 		}
-		if len(roleTokens) >= 2 && !secondIsNumeric && aliases != nil && aliases.Resolve(strings.ToLower(roleTokens[1])) > 0 {
+		roleTokens := rest[:1]
+		if len(optional) > 3 {
+			return parsed, fmt.Errorf("参数过多：角色缩写后最多再写卡牌ID、花前/花后和玩家名")
+		}
+		if aliases == nil {
+			return parsed, fmt.Errorf("角色缩写解析暂不可用")
+		}
+		characterID := resolveCharacterAliasOrID(roleTokens[0], aliases)
+		if characterID < 1 || characterID > 26 {
+			return parsed, fmt.Errorf("无法识别角色缩写「%s」，请检查缩写后重试", roleTokens[0])
+		}
+		if isTop100 {
+			parsed.FrameID = 10000 + characterID
+		} else {
+			parsed.FrameID = 10026 + characterID
+		}
+		parsed.CharacterIDs = []int{characterID}
+	} else {
+		var roleTokens []string
+		if len(rest) >= 6 {
+			optional = rest[6:]
+			roleTokens = rest[:6]
+		} else {
+			secondIsNumeric := false
+			if len(rest) >= 2 {
+				_, secondIsNumeric = parseIntToken(rest[1])
+			}
+			if len(rest) >= 2 && !secondIsNumeric && aliases != nil && aliases.Resolve(strings.ToLower(rest[1])) > 0 {
+				return parsed, fmt.Errorf("角色缩写需要正好提供 1 个或 6 个")
+			}
+			if len(rest) > 4 {
+				return parsed, fmt.Errorf("参数过多：最多再写卡牌ID、花前/花后和玩家名")
+			}
+			optional = rest[1:]
+			roleTokens = rest[:1]
+		}
+		if len(optional) > 3 {
+			return parsed, fmt.Errorf("角色缩写需要正好提供 1 个或 6 个，后面最多再写卡牌ID、花前/花后和玩家名")
+		}
+		if aliases == nil {
+			return parsed, fmt.Errorf("角色缩写解析暂不可用")
+		}
+		for _, alias := range roleTokens {
+			characterID := resolveCharacterAliasOrID(alias, aliases)
+			if characterID < 1 || characterID > 26 {
+				return parsed, fmt.Errorf("无法识别角色缩写「%s」，请检查缩写后重试", alias)
+			}
+			parsed.CharacterIDs = append(parsed.CharacterIDs, characterID)
+		}
+		if len(parsed.CharacterIDs) == 1 {
+			parsed.CharacterIDs = []int{parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0]}
+		} else if len(parsed.CharacterIDs) != 6 {
 			return parsed, fmt.Errorf("角色缩写需要正好提供 1 个或 6 个")
 		}
-		if len(roleTokens) > 4 {
-			return parsed, fmt.Errorf("参数过多：最多再写卡牌ID、花前/花后和玩家名")
+		if isTop100 {
+			parsed.FrameID = 20001
+		} else {
+			parsed.FrameID = 20002
 		}
-		optional = roleTokens[1:]
-		roleTokens = roleTokens[:1]
 	}
-	if len(optional) > 3 {
-		return parsed, fmt.Errorf("角色缩写需要正好提供 1 个或 6 个，后面最多再写卡牌ID、花前/花后和玩家名")
-	}
-	if aliases == nil {
-		return parsed, fmt.Errorf("角色缩写解析暂不可用")
-	}
-	for _, alias := range roleTokens {
-		characterID := aliases.Resolve(strings.ToLower(alias))
-		if characterID == 0 {
-			characterID, _ = strconv.Atoi(alias)
-		}
-		if characterID < 1 || characterID > 26 {
-			return parsed, fmt.Errorf("无法识别角色缩写「%s」，请检查缩写后重试", alias)
-		}
-		parsed.CharacterIDs = append(parsed.CharacterIDs, characterID)
-	}
-	if len(parsed.CharacterIDs) == 1 {
-		parsed.CharacterIDs = []int{parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0], parsed.CharacterIDs[0]}
-	} else if len(parsed.CharacterIDs) != 6 {
-		return parsed, fmt.Errorf("角色缩写需要正好提供 1 个或 6 个")
-	}
-
-	parsed.FrameID = frameID
 	for _, token := range optional {
 		lower := strings.ToLower(token)
 		namePrefix := ""
@@ -178,20 +206,47 @@ func parseWorldBloomFrameArgs(raw string, aliases *cards.CharaAliasResolver) (wo
 	return parsed, nil
 }
 
-func (m *WorldBloomFrameModule) boundLeaderCard(ctx context.Context, req router.Request) (int, *bool) {
+func resolveCharacterAliasOrID(alias string, aliases *cards.CharaAliasResolver) int {
+	characterID := aliases.Resolve(strings.ToLower(alias))
+	if characterID == 0 {
+		characterID, _ = strconv.Atoi(alias)
+	}
+	return characterID
+}
+
+type boundProfileInfo struct {
+	leaderCardID     int
+	leaderTrained    *bool
+	leaderMasterRank *int
+	profileName      string
+	honors           any
+}
+
+func (m *WorldBloomFrameModule) boundProfileInfo(ctx context.Context, req router.Request) boundProfileInfo {
+	var info boundProfileInfo
 	if m.binds == nil || m.profile == nil {
-		return 0, nil
+		return info
 	}
 	uid, _, exists, err := m.binds.GetUserBind(ctx, req.Event.UserID, int(req.Server))
 	if err != nil || !exists {
-		return 0, nil
+		return info
 	}
 	p, err := m.profile.GetProfile(ctx, strconv.FormatInt(uid, 10), int(req.Server))
 	if err != nil || p == nil || len(p.UserDecks) == 0 || p.UserDecks[0] <= 0 {
-		return 0, nil
+		return info
 	}
-	trained := len(p.SpecialTraining) > 0 && p.SpecialTraining[0]
-	return int(p.UserDecks[0]), &trained
+	info.leaderCardID = int(p.UserDecks[0])
+	if len(p.SpecialTraining) > 0 {
+		trained := p.SpecialTraining[0]
+		info.leaderTrained = &trained
+	}
+	if len(p.DeckMasterRanks) > 0 {
+		mr := p.DeckMasterRanks[0]
+		info.leaderMasterRank = &mr
+	}
+	info.profileName = p.Name
+	info.honors = p.Honors
+	return info
 }
 
 func (m *WorldBloomFrameModule) handle(ctx context.Context, req router.Request) *onebot.ActionRequest {
@@ -236,17 +291,25 @@ func (m *WorldBloomFrameModule) handle(ctx context.Context, req router.Request) 
 	}
 	payload := map[string]any{"pjsk_type": int(req.Server), "help": parsed.Help}
 	if !parsed.Help {
-		leaderCardID, leaderTrained := 0, (*bool)(nil)
-		if parsed.CardID == 0 {
-			leaderCardID, leaderTrained = m.boundLeaderCard(ctx, req)
-		}
 		payload["frame_id"] = parsed.FrameID
 		payload["character_ids"] = parsed.CharacterIDs
 		payload["card_id"] = parsed.CardID
-		payload["leader_card_id"] = leaderCardID
-		payload["leader_trained"] = leaderTrained
 		payload["trained"] = parsed.Trained
 		payload["player_name"] = parsed.PlayerName
+		if parsed.CardID == 0 {
+			info := m.boundProfileInfo(ctx, req)
+			payload["leader_card_id"] = info.leaderCardID
+			payload["leader_trained"] = info.leaderTrained
+			if info.leaderMasterRank != nil {
+				payload["leader_master_rank"] = *info.leaderMasterRank
+			}
+			if info.profileName != "" {
+				payload["profile_name"] = info.profileName
+			}
+			if info.honors != nil {
+				payload["honors"] = info.honors
+			}
+		}
 	}
 	imageBytes, err := m.draw.Render(ctx, "world_bloom_frame", payload)
 	if err != nil {

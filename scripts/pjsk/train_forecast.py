@@ -60,8 +60,30 @@ def clean_points(points, start_ts, end_ts):
     return dedup
 
 
+def load_event_bounds(data_dir, region):
+    bounds = {}
+    events_path = os.path.join(data_dir, "ondemand", region, "events.json")
+    if os.path.exists(events_path):
+        for ev in json.load(open(events_path, encoding="utf-8")):
+            eid = int(ev["id"])
+            s_ts = int(ev.get("startAt", 0)) // 1000
+            e_ts = int(ev.get("aggregateAt", 0)) // 1000
+            if s_ts > 0 and e_ts > s_ts:
+                bounds[eid] = (s_ts, e_ts, ev.get("eventType", "marathon"))
+    wb_path = os.path.join(data_dir, "ondemand", region, "worldBlooms.json")
+    if os.path.exists(wb_path):
+        for wb in json.load(open(wb_path, encoding="utf-8")):
+            ch_id = int(wb["chapterNo"]) * 1000 + int(wb["eventId"])
+            s_ts = int(wb.get("chapterStartAt", 0)) // 1000
+            e_ts = int(wb.get("aggregateAt", 0)) // 1000
+            if s_ts > 0 and e_ts > s_ts:
+                bounds[ch_id] = (s_ts, e_ts, "world_bloom")
+    return bounds
+
+
 def load_all_curves(data_dir):
     curves = {}
+    bounds_by_region = {r: load_event_bounds(data_dir, r) for r in ("jp", "cn", "tw")}
     records_gz = os.path.join(data_dir, "ondemand", "forecast", "models", "dataset", "records.jsonl.gz")
     if os.path.exists(records_gz):
         with gzip.open(records_gz, "rt", encoding="utf-8") as f:
@@ -72,39 +94,42 @@ def load_all_curves(data_dir):
                 rank = int(r["rank"])
                 if rank not in TARGET_RANKS:
                     continue
+                reg = r["region"]
+                eid = int(r["event_id"])
                 start_ts, end_ts = int(r["start_ts"]), int(r["end_ts"])
+                ev_type = r.get("type", "marathon")
+                if eid in bounds_by_region.get(reg, {}):
+                    start_ts, end_ts, ev_type = bounds_by_region[reg][eid]
                 pts = clean_points(r["points"], start_ts, end_ts)
                 if len(pts) < 20:
                     continue
-                cov = (pts[-1][0] - pts[0][0]) / max(1, end_ts - start_ts)
-                if cov < 0.70 or (end_ts - pts[-1][0]) > 6 * 3600:
+                dur = max(1, end_ts - start_ts)
+                if (pts[0][0] - start_ts) > 6 * 3600 or (end_ts - pts[-1][0]) > 6 * 3600:
                     continue
-                key = (r["region"], int(r["event_id"]), rank)
-                curves[key] = {
-                    "region": r["region"],
-                    "event_id": int(r["event_id"]),
+                if (pts[-1][0] - pts[0][0]) / dur < 0.85:
+                    continue
+                curves[(reg, eid, rank)] = {
+                    "region": reg,
+                    "event_id": eid,
                     "rank": rank,
-                    "type": r.get("type", "marathon"),
+                    "type": ev_type,
                     "start_ts": start_ts,
                     "end_ts": end_ts,
-                    "final_score": max(float(r["final_score"]), pts[-1][1]),
+                    "final_score": pts[-1][1],
                     "points": pts,
                 }
 
     for region in ("jp", "cn", "tw"):
-        events_path = os.path.join(data_dir, "ondemand", region, "events.json")
-        if not os.path.exists(events_path):
+        events = bounds_by_region.get(region, {})
+        if not events:
             continue
-        events = {e["id"]: e for e in json.load(open(events_path, encoding="utf-8"))}
         db_dir = os.path.join(data_dir, "archive", "ranking", f"sk_{region}")
         for db_path in sorted(glob.glob(os.path.join(db_dir, "*_ranking.db"))):
             eid = int(os.path.basename(db_path).split("_")[0])
             ev = events.get(eid)
             if not ev:
                 continue
-            start_ts = int(ev["startAt"]) // 1000
-            end_ts = int(ev["aggregateAt"]) // 1000
-            ev_type = ev.get("eventType", "marathon")
+            start_ts, end_ts, ev_type = ev
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             ranks_present = {r[0] for r in conn.execute("SELECT DISTINCT rank FROM runs").fetchall()}
             for rank in sorted(TARGET_RANKS & ranks_present):
@@ -131,8 +156,10 @@ def load_all_curves(data_dir):
                 pts = clean_points(rows, start_ts, end_ts)
                 if len(pts) < 20:
                     continue
-                cov = (pts[-1][0] - pts[0][0]) / max(1, end_ts - start_ts)
-                if cov < 0.70 or (end_ts - pts[-1][0]) > 6 * 3600:
+                dur = max(1, end_ts - start_ts)
+                if (pts[0][0] - start_ts) > 6 * 3600 or (end_ts - pts[-1][0]) > 6 * 3600:
+                    continue
+                if (pts[-1][0] - pts[0][0]) / dur < 0.85:
                     continue
                 curves[(region, eid, rank)] = {
                     "region": region,
